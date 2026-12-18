@@ -512,6 +512,42 @@ def init_db():
     except Exception:
         pass
 
+    # 点线世界（AI 位置）：角色位置状态 + 位置日志
+    try:
+        cur.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS char_position (
+                cid INTEGER PRIMARY KEY,
+                mode TEXT DEFAULT 'idle',
+                node TEXT DEFAULT 'apartment',
+                x REAL DEFAULT 0,
+                y REAL DEFAULT 0,
+                route_json TEXT DEFAULT '',
+                dest TEXT DEFAULT '',
+                depart_ts REAL DEFAULT 0,
+                arrive_ts REAL DEFAULT 0,
+                plan_dest TEXT DEFAULT '',
+                plan_ts REAL DEFAULT 0,
+                last_judge_ts REAL DEFAULT 0,
+                updated_ts REAL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS position_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cid INTEGER NOT NULL,
+                ts REAL,
+                event TEXT DEFAULT '',
+                from_node TEXT DEFAULT '',
+                to_node TEXT DEFAULT '',
+                detail TEXT DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_position_logs_cid_ts ON position_logs(cid, ts);
+            CREATE INDEX IF NOT EXISTS idx_position_logs_cid_id ON position_logs(cid, id);
+            """
+        )
+        conn.commit()
+    except Exception:
+        pass
+
 
 # ============ 角色 ============
 
@@ -2011,3 +2047,83 @@ def count_group_messages(gid: int) -> int:
     conn = get_conn()
     r = conn.execute("SELECT COUNT(*) AS n FROM group_messages WHERE group_id=?", (int(gid),)).fetchone()
     return int(r["n"] if r else 0)
+
+
+# ============ 点线世界：角色位置 ============
+
+_POS_FIELDS = ("mode", "node", "x", "y", "route_json", "dest",
+               "depart_ts", "arrive_ts", "plan_dest", "plan_ts",
+               "last_judge_ts", "updated_ts")
+
+
+def get_position(cid: int):
+    conn = get_conn()
+    row = conn.execute("SELECT * FROM char_position WHERE cid=?", (int(cid),)).fetchone()
+    return dict(row) if row else None
+
+
+def save_position(cid: int, **fields):
+    """部分更新位置；不存在则创建。"""
+    cid = int(cid)
+    now = time.time()
+    fields = {k: v for k, v in fields.items() if k in _POS_FIELDS}
+    fields.setdefault("updated_ts", now)
+    conn = get_conn()
+    cur = conn.execute("SELECT cid FROM char_position WHERE cid=?", (cid,)).fetchone()
+    if cur is None:
+        base = {"cid": cid, "mode": "idle", "node": "apartment", "x": 0, "y": 0,
+                "route_json": "", "dest": "", "depart_ts": 0, "arrive_ts": 0,
+                "plan_dest": "", "plan_ts": 0, "last_judge_ts": 0, "updated_ts": now}
+        base.update(fields)
+        cols = ",".join(base.keys())
+        ph = ",".join("?" for _ in base)
+        try:
+            conn.execute("INSERT INTO char_position(%s) VALUES(%s)" % (cols, ph), tuple(base.values()))
+        except sqlite3.IntegrityError:
+            # 并发首次写入：另一个线程已经插入了，改成更新
+            sets = ",".join("%s=?" % k for k in fields)
+            conn.execute("UPDATE char_position SET %s WHERE cid=?" % sets,
+                         tuple(fields.values()) + (cid,))
+    else:
+        sets = ",".join("%s=?" % k for k in fields)
+        conn.execute("UPDATE char_position SET %s WHERE cid=?" % sets,
+                     tuple(fields.values()) + (cid,))
+    conn.commit()
+    return get_position(cid)
+
+
+def list_positions() -> list:
+    conn = get_conn()
+    rows = conn.execute("SELECT * FROM char_position").fetchall()
+    return [dict(r) for r in rows]
+
+
+def add_position_log(cid: int, event: str, from_node: str = "", to_node: str = "",
+                     detail: str = "", ts: float = None):
+    try:
+        conn = get_conn()
+        conn.execute(
+            "INSERT INTO position_logs(cid, ts, event, from_node, to_node, detail) VALUES(?,?,?,?,?,?)",
+            (int(cid), float(ts if ts is not None else time.time()),
+             str(event or "")[:30], str(from_node or "")[:40], str(to_node or "")[:40],
+             str(detail or "")[:500]))
+        conn.commit()
+    except Exception:
+        pass
+
+
+def list_position_logs(cid: int, limit: int = 50) -> list:
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT * FROM position_logs WHERE cid=? ORDER BY id DESC LIMIT ?",
+        (int(cid), max(1, min(int(limit), 500)))).fetchall()
+    return [dict(r) for r in reversed(rows)]
+
+
+def prune_position_logs(days: int = 30) -> int:
+    """清理过期位置日志，返回删除条数。"""
+    cutoff = time.time() - max(1, int(days)) * 86400.0
+    conn = get_conn()
+    cur = conn.execute("DELETE FROM position_logs WHERE ts < ?", (cutoff,))
+    conn.commit()
+    return int(cur.rowcount or 0)

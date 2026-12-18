@@ -180,6 +180,7 @@ backend/                 Backend
 ├── memory_kb.py         Long-term memory: ingestion rules, embeddings, hybrid retrieval, decay, forgetting
 ├── media.py             TTS, image/video generation, image captioning, video understanding, transcription
 ├── knowledge.py         Knowledge base: chunking, embeddings, rerank, two-tier retrieval
+├── world_graph.py       AI location (fold world): place graph, movement, travel decisions
 ├── news.py              News: search, fetch, body cleaning
 ├── mailer.py            Optional email notifications (SMTP, off by default)
 ├── mini_balance.py      Mini-app backend: ledger
@@ -339,6 +340,19 @@ Minimal example:
 
 ---
 
+## AI location (fold world)
+
+- Each character lives on a 14-node point-and-line map (`backend/world_graph.py`). Position is a continuous coordinate (1 unit ≈ 1 minute of walking) stored in `char_position`; it survives restarts.
+- **Backend-only state**: the position is never shown in the UI. `ai._world_context_text()` injects it into the chat prompt (idle: “你现在在「家」”; moving: route + elapsed + ETA; reroutes mention it).
+- **Plans**: after the last message, an idle gap of `travel_idle_secs` (default 300s) triggers one LLM decision; without new messages it re-decides every `travel_rejudge_secs` (default 1800s). No judging while moving or while a plan is pending; at most 2 concurrent decisions.
+- **Movement**: the judge returns `{go, to, after_min, reason}`. At the planned time (or immediately) the shorter of “straight shortcut” and “walk the graph” is used; a new plan while moving reroutes from the current point; arrival is recorded in `position_logs`.
+- **Failure-safe**: timeout / invalid JSON / unknown destination → up to 3 retries, then stay put. Chinese place names are accepted; both `家` and the legacy name `公寓` map to `apartment`.
+- **Judge model**: any OpenAI-compatible `/chat/completions`; defaults to opencode zen go `deepseek-v4.1-flash`. Env: `WORLD_GRAPH_KEY`, `WORLD_GRAPH_BASE` (default `https://opencode.ai/zen/go/v1`), `WORLD_GRAPH_MODEL` (`OPENCODE_GO_*` also accepted).
+- **Admin APIs** (require `X-Admin-Token`): `GET /api/position?cid=`, `GET /api/position/logs?cid=&limit=`, `POST /api/position/plan`, `POST /api/position/judge`.
+- Regression tests: `backend/test_world_graph.py` (offline).
+
+---
+
 ## Deployment
 
 ### 0. Prerequisites
@@ -366,6 +380,10 @@ ARK_API_KEY=<your key>
 DASHSCOPE_API_KEY=<your key>
 MINIMAX_API_KEY=<your key>
 MINIMAX_GROUP_ID=<your group id>
+# Optional: AI location (fold world) judge model; defaults to opencode zen go deepseek-v4.1-flash
+# WORLD_GRAPH_KEY=<your key>
+# WORLD_GRAPH_BASE=https://opencode.ai/zen/go/v1
+# WORLD_GRAPH_MODEL=deepseek-v4.1-flash
 ```
 
 Generate a token:

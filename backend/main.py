@@ -36,6 +36,7 @@ import mini_weather
 import news
 import logger
 import secrets_cfg
+import world_graph
 
 APP_VERSION = "0.2.0"
 DATA_DIR = os.environ.get("STORIES_DATA_DIR", os.path.join(os.path.dirname(__file__), "data"))
@@ -1669,6 +1670,12 @@ def _settings_cleanup_tick():
             _log(f"[media] 清理过期未引用媒体文件 {cleaned} 个")
     except Exception as e:
         _log(f"[media] 媒体清理失败: {e}", level="WARNING")
+    try:
+        n3 = db.prune_position_logs(30)
+        if n3:
+            _log(f"[travel] 清理过期位置日志 {n3} 条")
+    except Exception as e:
+        _log(f"[travel] 位置日志清理失败: {e}", level="WARNING")
 
 
 def _wake_loop():
@@ -1683,11 +1690,30 @@ def _wake_loop():
         time.sleep(30)
 
 
+_travel_tick_state = {"last": 0.0}
+
+
+def _travel_tick():
+    """点线世界：推进移动/出发，空闲角色触发 LLM 行程判定（30 秒一次）。"""
+    now = time.time()
+    if now - _travel_tick_state["last"] < 30:
+        return
+    _travel_tick_state["last"] = now
+    try:
+        world_graph.tick(now)
+    except Exception as e:
+        _log(f"[travel] tick 异常: {e}", level="WARNING")
+    try:
+        world_graph.maybe_judge_all(now)
+    except Exception as e:
+        _log(f"[travel] judge 异常: {e}", level="WARNING")
+
+
 def _ai_loop():
     """AI 密集步骤独立线程：闹铃判断/回复生成/朋友圈任务慢也不会拖慢快速定时器"""
     time.sleep(20)
     while True:
-        for step in (_wake_tick, _process_all_pending, _moment_tick, _memory_tick):
+        for step in (_wake_tick, _process_all_pending, _moment_tick, _memory_tick, _travel_tick):
             try:
                 step()
             except Exception as e:
@@ -3678,6 +3704,56 @@ def stickers():
     }
 
 
+# ============ 点线世界：角色位置（调试/管理用，不在客户端展示）============
+
+class PositionPlanIn(BaseModel):
+    cid: int = Field(ge=0, le=_MAX_ID)
+    to: str = Field(max_length=40)
+    after_min: int = Field(0, ge=0, le=720)
+
+
+class PositionCidIn(BaseModel):
+    cid: int = Field(ge=0, le=_MAX_ID)
+
+
+@app.get("/api/position")
+def position_api(request: Request, cid: int):
+    _require_admin(request)
+    if not db.get_character(int(cid)):
+        raise HTTPException(404, "角色不存在")
+    return {"ok": True, "state": world_graph.debug_state(int(cid))}
+
+
+@app.get("/api/position/logs")
+def position_logs_api(request: Request, cid: int, limit: int = 50):
+    _require_admin(request)
+    if not db.get_character(int(cid)):
+        raise HTTPException(404, "角色不存在")
+    return {"ok": True, "items": db.list_position_logs(int(cid), int(limit))}
+
+
+@app.post("/api/position/plan")
+def position_plan_api(request: Request, data: PositionPlanIn):
+    _require_admin(request)
+    if not db.get_character(int(data.cid)):
+        raise HTTPException(404, "角色不存在")
+    ok = world_graph.set_plan(int(data.cid), str(data.to), int(data.after_min or 0))
+    return {"ok": bool(ok), "state": world_graph.debug_state(int(data.cid))}
+
+
+@app.post("/api/position/judge")
+def position_judge_api(request: Request, data: PositionCidIn):
+    """手动触发一次判定：只排队，立即返回；结果看 /api/position/logs。"""
+    _require_admin(request)
+    if not db.get_character(int(data.cid)):
+        raise HTTPException(404, "角色不存在")
+    cooldown = float(world_graph._judge_cooldown.get(int(data.cid)) or 0)
+    queued = world_graph.request_judge(int(data.cid), manual=True)
+    return {"ok": True, "queued": bool(queued),
+            "state": world_graph.debug_state(int(data.cid)),
+            "last_trigger_ts": cooldown}
+
+
 @app.get("/api/logs")
 def logs(request: Request, lines: int = 200):
     _require_admin(request)
@@ -4005,6 +4081,8 @@ def admin_settings_get(request: Request):
             "world_recognize_enabled": 1,
             "world_context_max": 10,
             "world_context_days": 7,
+            "travel_idle_secs": 300,
+            "travel_rejudge_secs": 1800,
             "news_enabled": 1,
             "news_clean_enabled": 1,
             "news_clean_model": ai.MODEL_FLASH,
