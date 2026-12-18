@@ -170,6 +170,7 @@ backend/                 后端
 ├── memory_kb.py         长期记忆：入库判定、向量化、混合检索、时间衰减、遗忘
 ├── media.py             TTS、出图、出视频、图片转述、视频理解、语音转写
 ├── knowledge.py         知识库：切片、embedding、rerank、双层检索
+├── world_graph.py       AI 位置功能（点线世界）：地点图、移动推进、行程判定
 ├── news.py              新闻：搜索、抓取、正文清洗
 ├── mailer.py            可选邮件通知（SMTP，默认关闭）
 ├── mini_balance.py      小程序后端：记账
@@ -325,6 +326,19 @@ sdk.js：query 带 token，同时带 X-App-Token 头
 
 ---
 
+## AI 位置功能（点线世界）
+
+- 角色在由 14 个地点组成的点线图上活动（`backend/world_graph.py`），位置用连续坐标记录（1 坐标单位 ≈ 1 分钟步行），状态存在 `char_position` 表，重启不丢。
+- **不在界面展示**：位置只作为后端状态，通过 `ai._world_context_text()` 注入聊天提示词（静止时“你现在在「家」”，移动中“正从「公园」前往「咖啡店」，已走 x 分钟，约 xx%”；半路改道会说明“刚在半路改了道”）。
+- **对话计划**：最后一条消息后空闲 `travel_idle_secs`（默认 300 秒）触发一次 LLM 判定；没有新对话时每 `travel_rejudge_secs`（默认 1800 秒）重判；移动中不判、有待执行计划不判；全局最多 2 个并发判定。
+- **移动**：判定返回 `{go, to, after_min, reason}`；到点（或立即）按“直线抄近路 / 经图节点”两种走法取更短者出发；移动中来了新计划立即从当前位置改道；到达写入 `position_logs`。
+- **失败安全**：超时 / JSON 非法 / 地点不在列表 → 重试 3 次，仍失败不移动；支持中文地名，`家` 与旧称 `公寓` 都映射到 `apartment`。
+- **判定模型**：OpenAI 兼容 `/chat/completions`，默认 opencode zen go `deepseek-v4.1-flash`。环境变量：`WORLD_GRAPH_KEY`、`WORLD_GRAPH_BASE`（默认 `https://opencode.ai/zen/go/v1`）、`WORLD_GRAPH_MODEL`；也可用 `OPENCODE_GO_*` 兼容名。
+- **管理接口**（需 `X-Admin-Token`）：`GET /api/position?cid=`、`GET /api/position/logs?cid=&limit=`、`POST /api/position/plan`、`POST /api/position/judge`。
+- 回归测试：`backend/test_world_graph.py`（不调用网络）。
+
+---
+
 ## 部署
 
 ### 0. 准备
@@ -352,6 +366,10 @@ ARK_API_KEY=<你的 Key>
 DASHSCOPE_API_KEY=<你的 Key>
 MINIMAX_API_KEY=<你的 Key>
 MINIMAX_GROUP_ID=<你的 GroupId>
+# 可选：AI 位置功能（点线世界）的行程判定模型，默认 opencode zen go deepseek-v4.1-flash
+# WORLD_GRAPH_KEY=<你的 Key>
+# WORLD_GRAPH_BASE=https://opencode.ai/zen/go/v1
+# WORLD_GRAPH_MODEL=deepseek-v4.1-flash
 ```
 
 生成随机令牌：

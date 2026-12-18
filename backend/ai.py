@@ -2848,6 +2848,23 @@ def _world_day_label(ts) -> str:
 
 
 def _world_context_text(cid: int, per_world: int = 0) -> str:
+    """世界上下文 = 世界动态 + 点线世界位置（在哪儿 / 在路上进度）。"""
+    parts = []
+    try:
+        parts.append(_world_events_text(cid, per_world))
+    except Exception:
+        pass
+    try:
+        import world_graph
+        p = world_graph.position_text(int(cid))
+        if p:
+            parts.append(p)
+    except Exception:
+        pass
+    return "\n".join(x for x in parts if x)
+
+
+def _world_events_text(cid: int, per_world: int = 0) -> str:
     """同一世界里的公开动态（跨角色见闻一致，动态读取；删除即消失；条数/天数可配）"""
     if not cid:
         return ""
