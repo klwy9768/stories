@@ -13,6 +13,7 @@ import re
 import secrets as _secrets
 # (原 import shutil 未使用，已移除)
 import threading
+from collections import OrderedDict
 import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -216,8 +217,13 @@ if _cors_origins:
 
 _models_cache = {"ts": 0, "data": None}
 _models_fetching = False
-_login_fails = {}
+_login_fails = OrderedDict()   # 管理登录失败计数：单 IP + 全局 "__global__" 双维度，容量上限 500
 _login_lock = threading.Lock()
+_LOGIN_GLOBAL_KEY = "__global__"
+_LOGIN_IP_LIMIT = 5            # 单来源：60 秒内 5 次失败锁定
+_LOGIN_GLOBAL_LIMIT = 20       # 全局：60 秒内 20 次失败锁定（XFF 伪造无法绕过）
+_LOGIN_MAX_ENTRIES = 500
+_HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]+$")   # Host 头白名单字符（防御解析不一致）
 
 
 _proc_locks = {}
@@ -251,9 +257,15 @@ async def _token_guard(request: Request, call_next):
     - /api/*：App 请求头 X-App-Token；管理端接口另有 X-Admin-Token 校验
     - /media /uploads：?token=App令牌（App）或 ?token=管理令牌（管理页图片）
     - /media /uploads /api/mini：也接受 /api/ticket 签发的短时效票据（避免长期令牌进 URL）
-    - OPTIONS 预检直接放行，避免 CORS 失效"""
+    - OPTIONS 预检直接放行，避免 CORS 失效
+    - 路径一律取 ASGI scope["path"]（路由匹配用的真实路径），不使用受 Host 头影响的 URL 拼接路径
+    - Host 头只允许字母/数字/./-/: /[]，含 # ? / @ 等直接 400（防 CVE-2026-48710 类解析不一致）"""
+    path = request.scope.get("path") or "/"
+    if request.method != "OPTIONS":
+        host_val = request.headers.get("host", "")
+        if host_val and not _HOST_RE.match(host_val):
+            return JSONResponse(status_code=400, content={"detail": "bad host"})
     if APP_TOKEN and request.method != "OPTIONS":
-        path = request.url.path
         if path.startswith("/api/") or path.startswith("/media/") or path.startswith("/uploads/"):
             supplied = request.headers.get("X-App-Token", "") or request.query_params.get("token", "")
             admin_h = request.headers.get("X-Admin-Token", "")
@@ -269,13 +281,14 @@ async def _token_guard(request: Request, call_next):
 @app.middleware("http")
 async def _log_requests(request: Request, call_next):
     t0 = time.time()
+    path = request.scope.get("path") or "/"
     try:
         response = await call_next(request)
     except Exception as e:
-        logger.log_exc(f"[http] {request.method} {request.url.path} 异常: {e} ({(time.time()-t0):.2f}s)")
+        logger.log_exc(f"[http] {request.method} {path} 异常: {e} ({(time.time()-t0):.2f}s)")
         raise
-    if not request.url.path.startswith(("/uploads", "/media")):
-        _log(f"[http] {request.method} {request.url.path} -> {response.status_code} ({(time.time()-t0):.2f}s)")
+    if not path.startswith(("/uploads", "/media")):
+        _log(f"[http] {request.method} {path} -> {response.status_code} ({(time.time()-t0):.2f}s)")
     return response
 
 
@@ -3678,27 +3691,35 @@ def admin_login(data: LoginIn, request: Request):
     ip = (request.client.host if request.client else "?") or "?"
     now = time.time()
     with _login_lock:
-        if len(_login_fails) > 200:  # 防内存无限增长：清掉 1 小时无活动的记录
-            stale = [k for k, v in _login_fails.items() if now - float(v.get("last") or 0) > 3600]
-            for k in stale:
-                _login_fails.pop(k, None)
-        rec = _login_fails.get(ip) or {"n": 0, "until": 0.0, "last": 0.0}
-        if now < rec["until"]:
-            left = int(rec["until"] - now) + 1
-            return {"ok": False, "error": f"尝试过于频繁，请 {left} 秒后再试"}
+        # 容量上限：最多 500 条，淘汰最旧（防伪造来源/扫描把内存打爆）
+        while len(_login_fails) >= _LOGIN_MAX_ENTRIES:
+            _login_fails.popitem(last=False)
+        # 双维度检查：全局锁优先 + 单来源锁
+        for key in (_LOGIN_GLOBAL_KEY, ip):
+            r = _login_fails.get(key)
+            if r and now < r["until"]:
+                left = int(r["until"] - now) + 1
+                return {"ok": False, "error": f"尝试过于频繁，请 {left} 秒后再试"}
         if _safe_eq(data.password, ADMIN_PASSWORD):
             _login_fails.pop(ip, None)
+            _login_fails.pop(_LOGIN_GLOBAL_KEY, None)
             return {"ok": True, "token": _admin_token_issue()}
-        if now - rec["last"] > 300:
-            rec["n"] = 0
-        rec["n"] += 1
-        rec["last"] = now
-        if rec["n"] >= 5:
-            rec["until"] = now + 60
-            rec["n"] = 0
-            _login_fails[ip] = rec
+        # 失败：单来源与全局计数同时累加（伪造 XFF 改 IP 也逃不过全局阈值）
+        locked = False
+        for key, limit in ((ip, _LOGIN_IP_LIMIT), (_LOGIN_GLOBAL_KEY, _LOGIN_GLOBAL_LIMIT)):
+            rec = _login_fails.get(key) or {"n": 0, "until": 0.0, "last": 0.0}
+            if now - rec["last"] > 300:
+                rec["n"] = 0
+            rec["n"] += 1
+            rec["last"] = now
+            if rec["n"] >= limit:
+                rec["until"] = now + 60
+                rec["n"] = 0
+                locked = True
+            _login_fails[key] = rec
+            _login_fails.move_to_end(key)
+        if locked:
             return {"ok": False, "error": "尝试过于频繁，请 60 秒后再试"}
-        _login_fails[ip] = rec
         return {"ok": False, "error": "口令错误"}
 
 
