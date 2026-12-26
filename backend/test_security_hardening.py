@@ -312,6 +312,10 @@ for u in ("http://100.64.0.1/", "http://[::ffff:100.64.0.1]/", "ftp://example.co
           "file:///etc/passwd", "http://10.0.0.1/", "http://1.1.1.1:0/"):
     check("拒绝 %s" % u, main.news._host_public(u) is False)
 check("允许公网字面 IP", main.news._host_public("http://1.1.1.1/") is True)
+check("西安城市名/‘市’后缀/拼音规范化",
+      main.mini_weather.geocode("西安") == (34.25833, 108.92861, "西安")
+      and main.mini_weather.geocode("西安市") == (34.25833, 108.92861, "西安")
+      and main.mini_weather.geocode("Xi'an") == (34.25833, 108.92861, "西安"))
 
 print("\n[7b] 深嵌套 JSON 健壮性（422 而非 500）")
 deep_body = '{"password":' + '[' * 1200 + ']' * 1200 + '}'
