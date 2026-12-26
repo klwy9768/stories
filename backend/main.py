@@ -1576,6 +1576,12 @@ async def _save_upload_stream(f: UploadFile, dst_path: str, limit: int) -> int:
     return total
 
 
+_IMAGE_UPLOAD_EXTS = (".png", ".jpg", ".gif", ".webp", ".bmp", ".heic")
+_VIDEO_UPLOAD_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".avi")
+_AUDIO_UPLOAD_EXTS = (".mp3", ".m4a", ".aac", ".wav", ".ogg", ".opus", ".flac", ".amr")
+_ALLOWED_UPLOAD_EXTS = frozenset(_IMAGE_UPLOAD_EXTS + _VIDEO_UPLOAD_EXTS + _AUDIO_UPLOAD_EXTS)
+
+
 def _sniff_image_ext(head: bytes) -> str:
     h = bytes(head or b"")
     if h.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -1649,13 +1655,21 @@ async def _save_validated_upload(f: UploadFile, dir_path: str, prefix: str, limi
                 limit = image_limit
         else:
             ext = _sniff_video_ext(head)
-    if not ext:
+    if not ext or ext not in _ALLOWED_UPLOAD_EXTS:
         raise HTTPException(400, "文件内容与类型不符")
     if len(head) > limit:
         raise HTTPException(400, "文件太大")
-    os.makedirs(dir_path, exist_ok=True)
-    fname = prefix + ext
-    path = os.path.join(dir_path, fname)
+    root = os.path.realpath(dir_path)
+    os.makedirs(root, exist_ok=True)
+    # 文件名只允许 basename + 安全字符白名单；最终路径必须仍位于固定根目录内
+    base_name = os.path.basename(str(prefix or "") + ext)
+    if (not base_name or base_name in (".", "..")
+            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", base_name)):
+        raise HTTPException(400, "文件名不合法")
+    path = os.path.realpath(os.path.join(root, base_name))
+    if os.path.dirname(path) != root:
+        raise HTTPException(400, "文件名不合法")
+    fname = base_name
     total = len(head)
     try:
         with open(path, "wb") as out:

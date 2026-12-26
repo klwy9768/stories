@@ -60,9 +60,9 @@ main._login_fails.clear()
 for i in range(20):
     main.admin_login(main.LoginIn(password="wrong"), fake_req("10.10.%d.%d" % (i // 250, i % 250 + 1)))
 r = main.admin_login(main.LoginIn(password="wrong"), fake_req("10.99.0.1"))
-check("全局锁内错误口令 -> 频繁提示", "频繁" in (r or {}).get("error", ""), str(r))
+check("全局锁内错误口令 -> 频繁提示", "频繁" in (r or {}).get("error", ""), str((r or {}).get("error")))
 r = main.admin_login(main.LoginIn(password=os.environ["ADMIN_PASSWORD"]), fake_req("10.99.0.1"))
-check("全局锁内正确口令仍可登录", r.get("ok") is True, str(r))
+check("全局锁内正确口令仍可登录", r.get("ok") is True, str(r.get("ok")))
 check("正确登录后全局锁与当前 IP 计数清除",
       main._LOGIN_GLOBAL_KEY not in main._login_fails and "10.99.0.1" not in main._login_fails,
       list(main._login_fails.keys())[-3:])

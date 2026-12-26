@@ -2084,6 +2084,14 @@ def count_group_messages(gid: int) -> int:
 _POS_FIELDS = ("mode", "node", "x", "y", "route_json", "dest",
                "depart_ts", "arrive_ts", "plan_dest", "plan_ts",
                "last_judge_ts", "updated_ts")
+_INSERT_POS_SQL = (
+    "INSERT INTO char_position(cid, mode, node, x, y, route_json, dest, depart_ts, arrive_ts, "
+    "plan_dest, plan_ts, last_judge_ts, updated_ts) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
+)
+_UPDATE_POS_SQL = (
+    "UPDATE char_position SET mode=?, node=?, x=?, y=?, route_json=?, dest=?, depart_ts=?, "
+    "arrive_ts=?, plan_dest=?, plan_ts=?, last_judge_ts=?, updated_ts=? WHERE cid=?"
+)
 
 
 def get_position(cid: int):
@@ -2093,31 +2101,27 @@ def get_position(cid: int):
 
 
 def save_position(cid: int, **fields):
-    """部分更新位置；不存在则创建。"""
+    """部分更新位置；不存在则创建。使用静态 SQL + 参数绑定，不拼接动态列名。"""
     cid = int(cid)
     now = time.time()
-    fields = {k: v for k, v in fields.items() if k in _POS_FIELDS}
-    fields.setdefault("updated_ts", now)
+    allowed = {k: v for k, v in fields.items() if k in _POS_FIELDS}
+    allowed.setdefault("updated_ts", now)
     conn = get_conn()
-    cur = conn.execute("SELECT cid FROM char_position WHERE cid=?", (cid,)).fetchone()
-    if cur is None:
-        base = {"cid": cid, "mode": "idle", "node": "apartment", "x": 0, "y": 0,
+    row = conn.execute("SELECT * FROM char_position WHERE cid=?", (cid,)).fetchone()
+    if row is None:
+        base = {"mode": "idle", "node": "apartment", "x": 0, "y": 0,
                 "route_json": "", "dest": "", "depart_ts": 0, "arrive_ts": 0,
                 "plan_dest": "", "plan_ts": 0, "last_judge_ts": 0, "updated_ts": now}
-        base.update(fields)
-        cols = ",".join(base.keys())
-        ph = ",".join("?" for _ in base)
+        base.update(allowed)
         try:
-            conn.execute("INSERT INTO char_position(%s) VALUES(%s)" % (cols, ph), tuple(base.values()))
+            conn.execute(_INSERT_POS_SQL, (cid,) + tuple(base[k] for k in _POS_FIELDS))
         except sqlite3.IntegrityError:
-            # 并发首次写入：另一个线程已经插入了，改成更新
-            sets = ",".join("%s=?" % k for k in fields)
-            conn.execute("UPDATE char_position SET %s WHERE cid=?" % sets,
-                         tuple(fields.values()) + (cid,))
-    else:
-        sets = ",".join("%s=?" % k for k in fields)
-        conn.execute("UPDATE char_position SET %s WHERE cid=?" % sets,
-                     tuple(fields.values()) + (cid,))
+            # 并发首次写入：另一个线程已经插入了，改用静态 UPDATE
+            row = conn.execute("SELECT * FROM char_position WHERE cid=?", (cid,)).fetchone()
+    if row is not None:
+        merged = {k: row[k] for k in _POS_FIELDS}
+        merged.update(allowed)
+        conn.execute(_UPDATE_POS_SQL, tuple(merged[k] for k in _POS_FIELDS) + (cid,))
     conn.commit()
     return get_position(cid)
 
