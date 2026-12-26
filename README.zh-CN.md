@@ -7,7 +7,8 @@
 一个**自托管的多角色 AI 聊天应用**：Flutter 客户端 + FastAPI 后端。
 
 角色可以私聊、群聊、发朋友圈、主动联系；有长期记忆（向量检索）；语音合成带情绪识别与缓存；
-支持多模型路由（DeepSeek / 豆包 / MiniMax）；管理后台与生活小程序（记账、待办、纪念日、电台、天气）。
+支持多模型路由（DeepSeek / 豆包 / MiniMax / xAI）；管理后台与生活小程序（天气、记账、待办、纪念日、电台、余额）。
+**数据安全是本项目的首要设计目标之一**，详见[安全与数据保护](#安全与数据保护)。
 
 > 本仓库是**框架代码**：不含任何用户数据、模型密钥、签名密钥或第三方美术素材。
 > 角色人设、提示词等业务内容由使用者在后台自行配置。
@@ -35,11 +36,12 @@
 | 朋友圈 | 角色自动发圈、评论、回复评论、点赞 |
 | 主动联系 | 沉默一段时间后主动开口（决策模型判定时机与话题） |
 | 长期记忆 | 自动入库、向量 + 关键词混合检索、时间衰减、重排、主动回忆、遗忘曲线 |
-| 语音 | TTS 合成（8 种情绪 + 音色微调）、分段混发、配额控制、内容哈希缓存 |
+| 语音 | TTS 合成（8 种情绪 + 音色微调）、分段混发、配额控制、内容哈希缓存；用户上传语音会校验音频头、独立限速，未发送时删除临时文件 |
 | 媒体 | AI 出图 / 出视频、图片转述、视频理解、语音转写 |
-| 世界 | 跨角色共享的公开事件（防止角色之间见闻矛盾） |
-| 小程序 | 服务端托管的 HTML 小应用（天气/记账/待办/纪念日/电台/余额），票据鉴权，可读写 KV 与事件，新增无需发版 |
+| 世界 | 跨角色共享的公开事件（防止角色之间见闻矛盾）+ 后端点线世界位置状态 |
+| 小程序 | 服务端托管的 HTML 小应用（天气/记账/待办/纪念日/电台/余额），按 app 作用域票据，配额受限的 KV/事件存储，新增无需发版 |
 | 管理后台 | 角色、消息、群聊、朋友圈、记忆、设置与日志 |
+| 安全与数据保护 | 管理员登录 fail-closed（锁定期管理员也会被拒）、12h 作用域票据、上传结构与配额校验、请求体限制、SSRF 防护、CSP/XFO/nosniff、密钥只走环境变量 —— 详见[安全与数据保护](#安全与数据保护) |
 | 运维 | 每日 / 每周 / 每月三级备份、对象存储归档、恢复演练、上游故障降级 |
 
 ---
@@ -170,13 +172,14 @@ backend/                 后端
 ├── media.py             TTS、出图、出视频、图片转述、视频理解、语音转写
 ├── knowledge.py         知识库：切片、embedding、rerank、双层检索
 ├── world_graph.py       AI 位置功能（点线世界）：地点图、移动推进、行程判定
+├── netguard.py          出站 SSRF 防护：公网 IP 校验、连接固定 IP、重定向复检、大小上限
 ├── news.py              新闻：搜索、抓取、正文清洗
 ├── mailer.py            可选邮件通知（SMTP，默认关闭）
-├── mini_balance.py      小程序后端：记账
+├── mini_balance.py      小程序后端：各模型平台余额查询
 ├── mini_weather.py      小程序后端：天气
 ├── parser.py            文本解析工具
-├── logger.py            日志（文件 + 内存环形缓冲）
-├── secrets_cfg.py       密钥读取（环境变量 > 本地 JSON）
+├── logger.py            日志（文件 + 内存环形缓冲，密钥脱敏）
+├── secrets_cfg.py       密钥读取（环境变量 > 本地 JSON；API 设置密钥仅走环境变量）
 ├── admin/index.html     管理后台单页
 ├── miniapps/            生活小程序（HTML + JS，服务端托管）
 └── test_*.py            回归测试
@@ -252,7 +255,7 @@ app/                     Flutter 客户端
 ```
 backend/miniapps/
 ├── manifest.json            清单：id / 名称 / 图标 / 颜色 / 描述
-├── common/sdk.js            公共 SDK：票据注入 + API 封装
+├── common/sdk.js            公共 SDK：作用域票据请求头鉴权 + API 封装
 ├── common/style.css         公共样式
 ├── weather/index.html       天气（双城、降雨提醒）
 ├── ledger/index.html        记账（随手记、月汇总）
@@ -263,65 +266,69 @@ backend/miniapps/
 ```
 
 App 启动时请求 `GET /api/miniapps` 拿到清单，点击后加载
-`/miniapps/<id>/index.html?token=<票据>`。
+`/miniapps/<id>/index.html?token=<作用域票据>`。
 
 ### 鉴权链路
 
 ```
-App 长期令牌
-   │  GET /api/ticket
-   ▼
-12 小时票据（HMAC-SHA256 签名，密钥自动生成落盘）
-   │
-   ▼
-/miniapps/<id>/index.html?token=票据
-   │
-   ▼
-sdk.js：query 带 token，同时带 X-App-Token 头
-   │
-   ▼
-票据只放行 /media/、/uploads/、/api/mini/
+App / 管理凭据
+   │  GET /api/ticket                     GET /api/ticket?scope=mini:<app>
+   ▼                                               ▼
+12 小时通用媒体票据                        12 小时按 app 作用域票据
+   │                                               │
+   ▼                                               ▼
+只能访问 /media/、/uploads/                  /miniapps/<app>/index.html?token=票据
+                                                   │
+                                                   ▼
+                                      sdk.js 用 replaceState 从地址栏清除 token
+                                      之后只通过 X-App-Token 请求头发送
+                                                   │
+                                                   ▼
+                         mini:<app> 票据：仅该 app 的 KV/事件 + 只读 chars/weather
+                         balance 作用域：仅 GET /api/mini/balance
 ```
 
 - 票据 **12 小时**过期，App 到期自动换新；
-- 票据不是长期令牌：页面 URL 即使被截图或分享，最多也只能在有效期内访问媒体与小程序接口；
-- 票据**不能**访问 `/api/bootstrap`、聊天、管理端等接口——白名单之外一律拒绝；
-- 票据密钥首次启动时随机生成并落盘（`data/ticket_secret`），不写进源码，重启不失效。
+- **通用媒体票据**只能访问 `/media/` 与 `/uploads/`，不能访问 `/api/mini/*`、`/api/bootstrap`、聊天或管理端；
+- 每个小程序使用独立的 **`mini:<app>` 作用域票据**（如 `mini:todo`）；后端会再次校验请求的 `app` 与票据 scope 一致，因此一个小程序的票据无法读写另一个小程序的数据（403）；
+- 余额小程序使用独立的 `scope=balance` 票据，只允许调用 `GET /api/mini/balance`；
+- 票据使用 HMAC-SHA256 签名；票据密钥首次启动时随机生成，保存为 `data/ticket_secret`（权限 `600`，不写进源码，重启不失效）；轮换该密钥会使所有已签发票据失效。
 
 ### 可用接口
 
-| 接口 | 方法 | 说明 |
+| 接口 | 方法 | 权限 / 限制 |
 |---|---|---|
-| `/api/mini/chars` | GET | 角色 `id` + 名字，供小程序选择「对谁说话」 |
-| `/api/mini/kv` | GET / POST | 键值存储，按 `app` 隔离；单值上限 200 KB，超限**直接报错**而不是静默截断 |
-| `/api/mini/events` | GET / POST | 事件流（记账 / 待办 / 纪念日），可按角色归属；同内容 90 秒内去重，7 天自动清理 |
-| `/api/mini/weather` | GET | 城市天气 |
-| `/api/mini/balance` | GET | 各模型平台余额（60 秒缓存，10 秒防连点） |
+| `/api/mini/chars` | GET | App/管理令牌或已签发的小程序作用域票据；只返回角色 `id` + 名字 |
+| `/api/mini/kv` | GET / POST | App/管理令牌，或匹配的 `mini:<app>` 票据（通用媒体票据会被拒绝）。只允许白名单 `(app, key)` 组合；单值 ≤ 200 KB、嵌套深度 ≤ 10、单 app ≤ 64 行、全表 ≤ 1000 行且 ≤ 2,000,000 字符；超限/超配额返回 400/429，绝不静默截断 |
+| `/api/mini/events` | GET / POST | GET 仅 App/管理令牌（票据拒绝）；POST 需 App/管理令牌或匹配的 `mini:<app>` 票据；只允许白名单 app，内容 ≤ 200 字；同 `app + content` 在 90 秒内去重（不依赖 `cid`）；事件表 5000 行硬上限滚动删除最旧，并保留 7 天自动清理 |
+| `/api/mini/weather` | GET | App/管理令牌或小程序作用域票据 |
+| `/api/mini/balance` | GET | 仅 `scope=balance` 票据或 App/管理令牌；60 秒缓存，强制刷新 10 秒防连点 |
 
 ### 写一个自己的小程序
 
 1. 新建 `backend/miniapps/<id>/index.html`，引用 `../common/sdk.js`；
 2. 在 `manifest.json` 的 `apps` 数组里加一条（id / 名称 / 图标 / 颜色 / 描述）；
-3. 页面里用 `MINI.kvGet / kvSet / event / weather / api` 访问数据；
-4. 重启后端，App 端无需更新。
+3. 若新小程序需要 KV/事件，还需在 `backend/main.py` 的 `_MINI_KV_ALLOWED`、`_MINI_KV_SHAPES`、`_TICKET_MINI_APPS` 中登记 `<id>` 和允许的 `(app, key)` 组合（白名单是刻意设计，不是任意键值空间）；
+4. 页面里用 `MINI.kvGet / kvSet / event / weather / api` 访问数据；
+5. 重启后端，App 端无需更新；WebView 会自动申请 `mini:<id>` 作用域票据。
 
-最小示例：
+最小示例（使用内置白名单键）：
 
 ```html
 <script src="../common/sdk.js"></script>
 <script>
-  MINI.kvGet('memo', 'today').then(function (r) {
-    document.body.textContent = r.value || '还没有记录';
+  MINI.kvGet('todo', 'items').then(function (r) {
+    document.body.textContent = '待办数量：' + ((r.value || []).length);
   });
 </script>
 ```
 
 ### 安全边界
 
-- WebView 只允许同源 HTTPS 导航（本地调试放行 `localhost` / 模拟器地址），
-  `javascript:`、`file:`、`data:` 与外部域名一律拦截；
-- 页面拿不到 App 的长期令牌，也读不到其他小程序的 KV（按 `app` 隔离）；
-- `chars` 只返回 id 和名字，不返回人设、记忆或聊天内容。
+- WebView 只允许同源 HTTPS 导航（本地调试放行 `localhost` / 模拟器地址），`javascript:`、`file:`、`data:` 与外部域名一律拦截；
+- 页面拿不到 App 长期令牌或管理令牌；每个页面只拿到自己的 12h 作用域票据，服务端 handler 还会核对票据 scope 与请求的 app 是否一致；
+- `chars` 只返回 id 和名字，不返回人设、记忆或聊天内容；
+- 小程序页面对文本做转义，使用 `data-idx` + 事件委托而不是把数据拼进内联 JS，加载后从地址栏清掉 token，并受 `X-Frame-Options: SAMEORIGIN` 与 CSP `frame-ancestors 'self'` 保护。
 
 ---
 
@@ -335,6 +342,32 @@ sdk.js：query 带 token，同时带 X-App-Token 头
 - **判定模型**：OpenAI 兼容 `/chat/completions`，默认 opencode zen go `deepseek-v4.1-flash`。环境变量：`WORLD_GRAPH_KEY`、`WORLD_GRAPH_BASE`（默认 `https://opencode.ai/zen/go/v1`）、`WORLD_GRAPH_MODEL`；也可用 `OPENCODE_GO_*` 兼容名。
 - **管理接口**（需 `X-Admin-Token`）：`GET /api/position?cid=`、`GET /api/position/logs?cid=&limit=`、`POST /api/position/plan`、`POST /api/position/judge`。
 - 回归测试：`backend/test_world_graph.py`（不调用网络）。
+
+---
+
+## 安全与数据保护
+
+**数据安全是本项目的首要设计目标之一。** Stories 把私聊、长期记忆、日常小程序数据（账本、待办、纪念日、位置）、媒体文件和模型 API 设置保存在你自己的服务器上，因此默认策略采用 **fail-closed**，并尽量缩小凭据暴露面。
+
+### 管理员登录采用 fail-closed：管理员也会被锁在外头
+
+- 管理员登录失败按两个维度限速：**单来源 IP：60 秒内 5 次**，**全局：60 秒内 20 次**。
+- 任一锁生效后，**服务端会在校验口令之前直接拒绝所有登录请求——即使输入正确的管理员口令、即使是管理员本人，也一样被拒绝**，直到 60 秒锁到期；管理员没有任何后门可以绕过。
+- **这是为了数据安全刻意做的设计。** 它防止攻击者在触发锁之后继续高速猜测口令，并明确选择“宁可暂时拒绝管理员登录，也不能让聊天记录、长期记忆、角色数据、模型配置和 API 密钥面临泄露风险”。代价是滥用触发锁后会出现最多约 60 秒的管理员登录不可用窗口；请在锁到期后重试，不要继续发送错误口令。
+- 已经签发且未过期的管理令牌仍可使用到 **12 小时** TTL 到期，因此正在进行的后台操作不会被打断。
+- 请始终按下方示例放在 nginx 后面，用 `$remote_addr` 覆盖 `X-Forwarded-For`，绝不要把 `8001` 端口直接暴露公网。锁状态保存在单进程内存中（本项目使用单个 uvicorn 进程）。
+- 管理令牌使用 HMAC-SHA256 签名，有效期 **12 小时**，保存在 `sessionStorage`（关闭标签即清除，不用 `localStorage`），不会进入 URL/query；后台媒体链接改用 `/api/ticket` 签发的短时效票据。
+- `/admin/api/*` 在参数校验之前就强制校验 `X-Admin-Token`，匿名请求直接 401，无法探测参数结构。
+
+### 其他安全默认项
+
+- **作用域票据**：12 小时通用媒体票据只能访问 `/media/`、`/uploads/`；每个小程序使用独立的 `mini:<app>` 票据，只能访问自身白名单 KV/事件及只读 `chars/weather`；余额使用 `scope=balance`。普通 `/api/*` 只接受请求头凭据，不接受 query token（旧版 App 的媒体 URL 仍兼容 query `APP_TOKEN`）。
+- **上传防护**：图片同时校验魔数与文件结构（PNG 块/CRC、JPEG SOF/SOS/EOI、GIF/WEBP/BMP/HEIC）；音频/视频校验容器头；上传按 1MB 分块流式写入并设置硬上限；用户语音上传有独立配额（每角色 12 次/分钟、300 次/天），未建立消息引用的临时文件立即删除；非内联媒体强制 `Content-Disposition: attachment` + `application/octet-stream`。
+- **请求限制**：解析前中间件预检请求体（`/admin/login` 16 KB、`/api/mini/*` 512 KB、普通 JSON 2 MB、multipart 105 MB），口令长度 ≤ 1024；KV 嵌套深度 ≤ 10 并有行数/字节配额；事件按内容+时间窗口去重并有 5000 行硬上限。
+- **安全响应头**：CSP（`frame-ancestors 'self'`、`connect-src 'self'` 等）、`X-Frame-Options: SAMEORIGIN`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Permissions-Policy`，后台页面加 `Cache-Control: no-store`；nginx 设置 `server_tokens off`。
+- **SSRF 防护（`backend/netguard.py`）**：仅允许 `http/https` 且必须解析到公网 IP（拒绝环回、私网、CGNAT、链路本地、IPv4-mapped 私网、保留/组播等）；重定向每一跳重新校验；TCP 连接固定到校验过的 IP（HTTPS 仍按原域名做 SNI 与证书校验）；禁用环境代理；所有抓取响应都有字节上限。
+- **密钥管理**：所有 API Key 只从环境变量或权限 `600` 的密钥文件读取；Anysearch 搜索密钥仅走环境变量，绝不回显到浏览器、绝不写入 SQLite；`search_api_key`、`volc_ak/sk`、`aliyun_ak/sk` 在管理接口中只返回掩码/是否已配置，写入时直接丢弃。日志对常见密钥形态脱敏。`secrets.env`、密钥文件和 `data/` 均被 git 与 Docker 构建排除。
+- **运行隔离**：Docker 镜像以非 root **UID/GID 10001** 运行，不包含测试或探针文件，基础镜像固定 digest，所有持久化数据放在明确挂载的数据卷中。回归测试见 [开发与测试](#开发与测试) 与 `backend/test_security*.py`。
 
 ---
 
@@ -358,29 +391,50 @@ cd stories
 创建 `secrets.env`（**不要提交到 git**）：
 
 ```ini
-STORIES_APP_TOKEN=<32 位随机十六进制>
-ADMIN_PASSWORD=<后台口令>
+STORIES_APP_TOKEN=<openssl rand -hex 16 生成>
+ADMIN_PASSWORD=<足够强的管理员口令>
 DEEPSEEK_API_KEYS=<你的 Key>
 ARK_API_KEY=<你的 Key>
 DASHSCOPE_API_KEY=<你的 Key>
 MINIMAX_API_KEY=<你的 Key>
 MINIMAX_GROUP_ID=<你的 GroupId>
-# 可选：AI 位置功能（点线世界）的行程判定模型，默认 opencode zen go deepseek-v4.1-flash
+# 可选：不设置时首次启动自动生成并保存为 0600 密钥文件；
+# 轮换它们会使所有管理令牌 / 票据立即失效
+# ADMIN_TOKEN_SECRET=<openssl rand -hex 32>
+# STORIES_TICKET_SECRET=<openssl rand -hex 32>
+# 可选搜索 Key：只从环境变量读取，不回显、不写入 SQLite
+# ANYSEARCH_API_KEY=<你的 Key>
+# 可选：AI 位置功能（点线世界）行程判定模型，默认 opencode zen go deepseek-v4.1-flash
 # WORLD_GRAPH_KEY=<你的 Key>
 # WORLD_GRAPH_BASE=https://opencode.ai/zen/go/v1
 # WORLD_GRAPH_MODEL=deepseek-v4.1-flash
 ```
 
-生成随机令牌：
+生成随机令牌并保护密钥文件：
 
 ```bash
 openssl rand -hex 16
+chmod 600 secrets.env
 ```
+
+> `secrets.env` 只通过 `--env-file` 注入，不会打进镜像；请保持 `600` 权限、不要提交到 git，并放在数据卷之外（或仅 root 可读）。
 
 ### 3. 构建并启动
 
+镜像以非 root **UID/GID 10001（stories）** 运行。首次启动前（以及从旧版 root 镜像升级后）需要把数据目录交给该 UID：
+
 ```bash
+sudo mkdir -p /srv/stories/data
+sudo chown -R 10001:10001 /srv/stories/data
+```
+
+构建并启动：
+
+```bash
+# Dockerfile 固定基础镜像 digest，且只安装锁定版本的 Python 依赖；
+# 默认使用官方 PyPI，可用 build-arg 切换镜像源：
 docker build -t stories-server .
+# docker build --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple -t stories-server .
 
 docker run -d --name stories-server \
   --restart unless-stopped \
@@ -390,12 +444,12 @@ docker run -d --name stories-server \
   stories-server
 ```
 
-数据全部落在 `/srv/stories/data`，删除容器不会丢数据。
+数据全部落在 `/srv/stories/data`，删除容器不会丢数据。若宿主机目录对 UID 10001 不可写，容器会启动失败或无法写入数据库与密钥，请保持上面的属主设置。
 
-健康检查：
+健康检查（`/api/*` 都需要 App 令牌）：
 
 ```bash
-curl -s http://127.0.0.1:8001/api/app_version
+curl -s -H "X-App-Token: <你的访问令牌>" http://127.0.0.1:8001/api/app_version
 ```
 
 ### 4. 反向代理与 HTTPS
@@ -485,6 +539,9 @@ flutter build apk --release \
 ### 6. 升级与回滚
 
 ```bash
+# 数据卷始终保持 UID 10001 属主
+sudo chown -R 10001:10001 /srv/stories/data
+
 # 升级
 git pull
 docker build -t stories-server:new .
@@ -493,7 +550,8 @@ docker run -d --name stories-server --restart unless-stopped \
   -p 127.0.0.1:8001:8001 -v /srv/stories/data:/app/data \
   --env-file ./secrets.env stories-server:new
 
-# 回滚：换回旧 tag 重启即可
+# 回滚：先停掉并删除当前容器，再换回旧 tag
+docker stop stories-server && docker rm stories-server
 docker run -d --name stories-server --restart unless-stopped \
   -p 127.0.0.1:8001:8001 -v /srv/stories/data:/app/data \
   --env-file ./secrets.env stories-server:old
@@ -511,9 +569,13 @@ docker run -d --name stories-server --restart unless-stopped \
 |---|---|
 | SQLite WAL | `journal_mode=WAL` + `busy_timeout=5000` + `synchronous=NORMAL`，进程崩溃后可自动回放日志 |
 | 单卷存储 | 数据库、媒体、向量、上传全部在挂载卷，容器随时可重建 |
+| 非 root 运行 | 镜像以 UID/GID `10001` 运行，`/srv/stories/data` 需归属 `10001:10001` |
 | 启动即校验 | 未配置 `STORIES_APP_TOKEN` 直接拒绝启动，不会以「零鉴权」状态裸奔 |
+| 管理员登录 fail-closed | 单 IP（5 次/60 秒）与全局（20 次/60 秒）锁生效时，**所有人包括输入正确口令的管理员都被拒绝**，直到 60 秒锁到期；这是为了数据安全刻意选择的策略 |
+| 作用域凭据 | 12h 媒体票据只能访问 `/media/`、`/uploads/`；每个小程序单独申请 `mini:<app>` 票据；管理令牌 12h 存 `sessionStorage`，不进 URL |
+| 密钥保护 | `secrets.env` 只用于 `--env-file`；令牌密钥自动生成且权限 `600`；`ANYSEARCH_API_KEY`、云 AK/SK 只走环境变量，不回显不落库 |
 | 表结构迁移 | 启动时按需 `ALTER TABLE` / 建表，老库可直接升级，无需手工改表 |
-| 票据密钥 | 自动生成并落盘，重启不失效，也不出现在源码里 |
+| 票据 / 管理密钥 | 自动生成并落盘（`data/ticket_secret`、`data/admin_token_secret`，权限 `600`），重启不失效、不写进源码；轮换即吊销旧票据/令牌 |
 
 ### 备份策略（参考实现）
 
@@ -557,17 +619,27 @@ docker run -d --name stories-server --restart unless-stopped \
 
 ## 配置
 
-密钥优先级：**环境变量 > `~/.stories_secrets.json` > `backend/secrets.local.json` > `data/secrets.json`**。
+密钥读取优先级：**环境变量 > `<data>/secrets.json` > `backend/secrets.local.json` > `~/.stories_secrets.json`**。
+只读取这里列出的文件，文件列表中靠后的文件覆盖靠前的；环境变量始终优先。
 
 | 变量 | 说明 |
 |---|---|
-| `STORIES_APP_TOKEN` | App 访问令牌（**必填**，未配置时服务拒绝启动） |
+| `STORIES_APP_TOKEN` | App 访问令牌（**必填**；未配置时服务拒绝启动，除非仅本地调试显式设置 `STORIES_ALLOW_NO_AUTH=1`） |
 | `ADMIN_PASSWORD` | 管理后台登录口令 |
-| `DEEPSEEK_API_KEYS` / `DEEPSEEK_BASES` | DeepSeek 官方 Key（支持多 Key 轮换） |
-| `ARK_API_KEY` | 火山方舟（豆包）Key |
-| `DASHSCOPE_API_KEY` / `DASHSCOPE_HOST` | 向量、重排、决策模型 |
+| `ADMIN_TOKEN_SECRET` | 可选的管理令牌 HMAC 密钥；未设置时自动生成到 `data/admin_token_secret`（`600`）。更换后所有已签发管理令牌立即失效 |
+| `STORIES_TICKET_SECRET` | 可选的 URL 票据 HMAC 密钥；未设置时自动生成到 `data/ticket_secret`（`600`）。更换后所有票据立即失效 |
+| `ANYSEARCH_API_KEY` | 可选的 Anysearch Key；**只走环境变量**，绝不回显到浏览器、绝不写入 SQLite |
+| `DEEPSEEK_API_KEY` / `DEEPSEEK_API_KEYS` / `DEEPSEEK_BASES` / `DEEPSEEK_KEY_PIN` | DeepSeek 官方 Key，可配置多 Key / 自定义 Base / 角色固定 Key |
+| `ARK_API_KEY` / `ARK_API_KEYS` | 火山方舟（豆包）Key |
+| `DASHSCOPE_API_KEY` / `DASHSCOPE_HOST` | 向量、重排、判定模型 |
 | `MINIMAX_API_KEY` / `MINIMAX_GROUP_ID` | 语音合成、视频生成 |
-| `ALIYUN_AK` / `ALIYUN_SK` | 余额查询（可选） |
+| `XAI_API_KEY` / `XAI_PROXY` | 可选 xAI 模型（需要 SOCKS5 代理） |
+| `VOLC_AK` / `VOLC_SK`、`ALIYUN_AK` / `ALIYUN_SK` | 可选余额查询凭据；只走环境变量，在管理接口中掩码显示 |
+| `WORLD_GRAPH_KEY` / `WORLD_GRAPH_BASE` / `WORLD_GRAPH_MODEL` | 可选 AI 位置判定模型（也兼容 `OPENCODE_GO_KEY` / `OPENCODE_GO_BASE` / `OPENCODE_GO_MODEL`） |
+| `STORIES_DATA_DIR` | 数据目录（镜像内默认 `/app/data`） |
+| `STORIES_CORS_ORIGINS` | 可选的逗号分隔跨域来源白名单；留空则不挂载 CORS 中间件 |
+| `STORIES_ALLOW_NO_AUTH` | 仅本地调试用；显式设为 `1` 会关闭 App 令牌校验，**生产环境绝对不要设置** |
+| `STORIES_MAIL_CONF` | 可选的邮件通知配置文件路径（见下节） |
 
 ---
 
@@ -589,8 +661,7 @@ cd backend
 python mailer.py "备份失败" "2026-11-02 的备份任务退出码 1"
 ```
 
-`SMTP_PASS` 或 `TO` 留空时功能自动停用，不会发起连接。配置文件含授权码，
-已加入 `.gitignore`，不要提交到仓库。也可以在代码里调用：
+`SMTP_PASS` 或 `TO` 留空时功能自动停用，不会发起连接。配置文件含授权码，已加入 `.gitignore`，不要提交到仓库，并建议 `chmod 600`。可用 `STORIES_MAIL_CONF` 指向其他路径；`SMTP_*` / `TO` 环境变量会覆盖文件配置。也可以在代码里调用：
 
 ```python
 import mailer
@@ -603,17 +674,27 @@ mailer.send("主题", "正文")
 
 ```bash
 cd backend
-python test_smoke.py        # 功能冒烟
-python test_security.py     # 令牌 / 票据 / 上传 / 小程序 KV 安全回归
-python test_full_chain.py   # 全链路
-python test_memory.py       # 记忆系统
-python test_media.py        # 媒体（默认离线桩；RUN_MEDIA_API=1 才打真实接口）
-python test_admin.py        # 管理端
-python test_logging.py      # 日志（含密钥脱敏）
+python test_smoke.py          # 功能冒烟
+python test_security.py       # 令牌 / 票据 / 上传 / 小程序 KV 安全回归
+python test_security_vulns.py # Host / 登录锁 / 响应头回归
+python test_security_hardening.py # 作用域票据、语音、深嵌套 JSON、图片结构、SSRF 等
+python test_memory.py         # 记忆系统
+python test_memory_regressions.py # 记忆 / 知识库回归
+python test_media.py          # 媒体（默认离线桩；RUN_MEDIA_API=1 才打真实接口）
+python test_logging.py        # 日志（含密钥脱敏）
+python test_mailer.py         # 邮件通知（离线）
+python test_admin.py          # 管理端
+python test_full_chain.py     # 全链路
+python test_world_graph.py    # AI 位置地点图 / 移动
+python test_voice_image.py    # 真实 TTS / 图片链路（需要外部真实接口）
 ```
 
-测试使用临时数据目录，不会碰生产数据。`test_media.py` 默认不联网，
-需要真实出图/合成时设置 `RUN_MEDIA_API=1`。
+CI 运行 8 个离线脚本：`test_smoke.py`、`test_security.py`、`test_security_vulns.py`、
+`test_security_hardening.py`、`test_memory.py`、`test_media.py`、`test_logging.py`、
+`test_mailer.py`。测试使用临时数据目录，不会碰生产数据。`test_media.py` 默认不联网，
+需要真实出图/合成时设置 `RUN_MEDIA_API=1`。`test_security_hardening.py` 覆盖管理员
+fail-closed 锁（锁定期内管理员正确口令也被拒）、小程序作用域票据、上传结构校验、
+语音生命周期和深嵌套 JSON 处理。
 
 ---
 
@@ -694,7 +775,7 @@ python test_logging.py      # 日志（含密钥脱敏）
 ## 已知限制
 
 - 单机单进程，不支持多实例横向扩展（SQLite + 进程内队列）
-- 管理后台是共享口令，不是多用户体系
+- 管理后台是共享口令，不是多用户体系；登录采用 **fail-closed**：单 IP 60 秒内失败 5 次或全局 20 次后，即使管理员输入正确口令也会被拒绝直到 60 秒锁到期——这是为了数据安全刻意选择的策略（详见[安全与数据保护](#安全与数据保护)）
 - 自带的不含 TLS：请在前面放 nginx/Caddy
 - 模型供应商需自行申请 Key，费用自负
 - 本项目不附带任何角色人设或素材，需自行创建
@@ -731,7 +812,7 @@ python test_logging.py      # 日志（含密钥脱敏）
 |---|---|---|
 | 提醒插件（reminder） | **提示词与关键词全部留空，功能自动停用** | 需在「设置与日志 → 提醒插件」自行填写判断提示词、提醒提示词与关键词；任一为空时不会向模型注入任何指令 |
 | 角色人设、知识库、语料 | **空** | 全部由使用者自行创建与导入 |
-| 内置小游戏 / 小程序 | 中性 | 记账、待办、纪念日、电台、天气 |
+| 内置小游戏 / 小程序 | 中性 | 记账、待办、纪念日、电台、天气、余额 |
 
 **为什么默认留空**：提示词属于业务内容，不同使用者的场景差异很大，交给使用者自行填写更合适；
 同时便于每个人对自己配置的内容负责。

@@ -8,8 +8,9 @@ A **self-hosted multi-persona AI chat app**: Flutter client + FastAPI backend.
 
 Characters can chat one-on-one, join group chats, post to a Moments feed, and reach out on their own.
 The backend adds long-term memory with vector retrieval, emotion-aware TTS with caching, multi-provider
-model routing (DeepSeek / Doubao / MiniMax), an admin console, and server-hosted mini apps
-(ledger, todo, anniversaries, radio, weather).
+model routing (DeepSeek / Doubao / MiniMax / xAI), an admin console, and server-hosted mini apps
+(weather, ledger, todo, anniversaries, radio, balance). Security and data protection are treated as
+first-class design goals — see [Security & data protection](#security--data-protection).
 
 > This repository is **framework code**: it contains no user data, model keys, signing keys, or third-party art assets.
 > Character personas and prompts are configured by the operator in the admin console.
@@ -38,11 +39,12 @@ Moments, mini apps, emoji panel, WeChat green, and more. See
 | Moments | Characters post automatically, comment, reply, and like |
 | Proactive messages | Characters start a conversation after a period of silence (timing and topic chosen by a model) |
 | Long-term memory | Automatic ingestion, hybrid vector + keyword retrieval, time decay, reranking, proactive recall, forgetting curve |
-| Voice | TTS with 8 emotions and voice tuning, mixed text/voice delivery, quota control, content-hash cache |
+| Voice | TTS with 8 emotions and voice tuning, mixed text/voice delivery, quota control, content-hash cache; user voice uploads validate audio headers, enforce independent rate limits and delete temporary files when nothing is sent |
 | Media | Image/video generation, image captioning, video understanding, speech transcription |
-| World state | Shared public events across characters (prevents contradictory knowledge) |
-| Mini apps | Server-hosted HTML apps (weather/ledger/todo/anniversary/radio/balance), ticket auth, KV and event storage, no app release needed |
+| World state | Shared public events across characters (prevents contradictory knowledge) + backend-only AI location on a point-and-line map |
+| Mini apps | Server-hosted HTML apps (weather/ledger/todo/anniversary/radio/balance), per-app scoped tickets, quota-limited KV/event storage, no app release needed |
 | Admin console | Characters, messages, groups, Moments, memory, settings, logs |
+| Security & data safety | Fail-closed admin login lock (administrators locked out too), 12h scoped tickets, upload structure/quota checks, request size limits, SSRF guard, CSP/XFO/nosniff, env-only secrets — [details](#security--data-protection) |
 | Operations | Daily/weekly/monthly backups, object-storage archive, restore drills, upstream failure degradation |
 
 ---
@@ -180,13 +182,14 @@ backend/                 Backend
 ├── media.py             TTS, image/video generation, image captioning, video understanding, transcription
 ├── knowledge.py         Knowledge base: chunking, embeddings, rerank, two-tier retrieval
 ├── world_graph.py       AI location (fold world): place graph, movement, travel decisions
+├── netguard.py          Outbound SSRF guard: public-IP check, pinned-IP connection, redirect revalidation, size caps
 ├── news.py              News: search, fetch, body cleaning
 ├── mailer.py            Optional email notifications (SMTP, off by default)
-├── mini_balance.py      Mini-app backend: ledger
+├── mini_balance.py      Mini-app backend: provider balance queries
 ├── mini_weather.py      Mini-app backend: weather
 ├── parser.py            Text parsing helpers
-├── logger.py            Logging (file + in-memory ring buffer)
-├── secrets_cfg.py       Secret loading (env vars > local JSON)
+├── logger.py            Logging (file + in-memory ring buffer, secret redaction)
+├── secrets_cfg.py       Secret loading (env vars > local JSON, env-only for API settings)
 ├── admin/index.html     Admin console (single page)
 ├── miniapps/            Mini apps (HTML + JS, server-hosted)
 └── test_*.py            Regression tests
@@ -263,7 +266,7 @@ Adding or changing a mini app **does not require an app release** — restart th
 ```
 backend/miniapps/
 ├── manifest.json            Manifest: id / name / icon / color / description
-├── common/sdk.js            Shared SDK: ticket injection + API wrapper
+├── common/sdk.js            Shared SDK: scoped-ticket header auth + API wrapper
 ├── common/style.css         Shared styles
 ├── weather/index.html       Weather (two cities, rain alerts)
 ├── ledger/index.html        Ledger (quick entries, monthly summary)
@@ -274,58 +277,67 @@ backend/miniapps/
 ```
 
 On launch the app requests `GET /api/miniapps` for the manifest, then loads
-`/miniapps/<id>/index.html?token=<ticket>`.
+`/miniapps/<id>/index.html?token=<scoped-ticket>`.
 
 ### Auth flow
 
 ```
-App long-lived token
-   │  GET /api/ticket
-   ▼
-12-hour ticket (HMAC-SHA256, key generated and persisted automatically)
-   │
-   ▼
-/miniapps/<id>/index.html?token=ticket
-   │
-   ▼
-sdk.js: token in query, also sent as X-App-Token header
-   │
-   ▼
-Ticket only grants /media/, /uploads/, /api/mini/
+App/Admin credential
+   │  GET /api/ticket                    GET /api/ticket?scope=mini:<app>
+   ▼                                              ▼
+12-hour generic media ticket            12-hour app-scoped ticket
+   │                                              │
+   ▼                                              ▼
+/media/, /uploads/ only                 /miniapps/<app>/index.html?token=ticket
+                                                  │
+                                                  ▼
+                                     sdk.js strips token from the URL (replaceState)
+                                     and sends it via X-App-Token header only
+                                                  │
+                                                  ▼
+                         mini:<app> ticket: only that app's KV/events + read-only chars/weather
+                         balance scope: only GET /api/mini/balance
 ```
 
 - Tickets expire after **12 hours**; the app renews them automatically;
-- A ticket is not the long-lived token: even if a page URL is screenshotted or shared, it only reaches
-  media files and mini-app endpoints while valid;
-- Tickets **cannot** reach `/api/bootstrap`, chat endpoints, or the admin API — anything outside the
-  allow-list is rejected;
-- The ticket key is generated randomly on first start and stored on disk (`data/ticket_secret`);
-  it is never in source code and survives restarts.
+- A **generic** media ticket only reaches `/media/` and `/uploads/` — it cannot call `/api/mini/*`,
+  `/api/bootstrap`, chat endpoints, or the admin API;
+- Each mini app receives a **`mini:<app>` scoped ticket** (for example `mini:todo`); the backend
+  verifies that the requested `app` matches the ticket scope, so one app's ticket cannot read or
+  write another app's KV/events (`403`);
+- The balance mini app uses a separate `scope=balance` ticket accepted only by
+  `GET /api/mini/balance`;
+- Tickets are HMAC-SHA256 signed; the ticket key is generated randomly on first start and stored in
+  `data/ticket_secret` with mode `600` (never in source, survives restarts). Rotating the key
+  invalidates all issued tickets.
 
 ### Available endpoints
 
-| Endpoint | Method | Description |
+| Endpoint | Method | Access / limits |
 |---|---|---|
-| `/api/mini/chars` | GET | Character `id` + name, so mini apps can pick "who to talk to" |
-| `/api/mini/kv` | GET / POST | Key-value store, isolated per `app`; 200 KB per value, oversized writes **fail loudly** instead of being silently truncated |
-| `/api/mini/events` | GET / POST | Event stream (ledger / todo / anniversary), optionally per character; identical content deduplicated within 90 s, auto-cleaned after 7 days |
-| `/api/mini/weather` | GET | City weather |
-| `/api/mini/balance` | GET | Provider balances (60 s cache, 10 s anti-spam) |
+| `/api/mini/chars` | GET | App/admin token or a scoped mini ticket; returns only character `id` + name |
+| `/api/mini/kv` | GET / POST | App/admin token or the matching `mini:<app>` ticket (generic media tickets are rejected). Only allow-listed `(app, key)` pairs; per value ≤ 200 KB, nesting depth ≤ 10, per-app ≤ 64 rows, global ≤ 1000 rows and ≤ 2,000,000 chars; oversized/quota writes fail loudly (400/429), never silently truncate |
+| `/api/mini/events` | GET / POST | GET: App/admin token only (tickets are rejected). POST: App/admin token or matching `mini:<app>` ticket; allow-listed apps, content ≤ 200 chars; identical `app + content` is deduplicated within 90 s regardless of `cid`; hard cap 5000 rows with oldest rolling out, plus 7-day cleanup |
+| `/api/mini/weather` | GET | App/admin token or scoped mini ticket |
+| `/api/mini/balance` | GET | `scope=balance` ticket or App/admin token only; 60 s cache, 10 s anti-spam for forced refresh |
 
 ### Build your own mini app
 
 1. Create `backend/miniapps/<id>/index.html` and include `../common/sdk.js`;
 2. Add an entry to the `apps` array in `manifest.json` (id / name / icon / color / description);
-3. Use `MINI.kvGet / kvSet / event / weather / api` from the page;
-4. Restart the backend — no app update needed.
+3. If the new app needs KV/events, register its `<id>` and allow-listed `(app, key)` pairs in
+   `_MINI_KV_ALLOWED`, `_MINI_KV_SHAPES` and `_TICKET_MINI_APPS` in `backend/main.py`; the allow-list
+   is deliberate, not an arbitrary key-value space;
+4. Use `MINI.kvGet / kvSet / event / weather / api` from the page;
+5. Restart the backend — no app release is needed; the WebView requests a `mini:<id>` ticket automatically.
 
-Minimal example:
+Minimal example using a built-in allow-listed pair:
 
 ```html
 <script src="../common/sdk.js"></script>
 <script>
-  MINI.kvGet('memo', 'today').then(function (r) {
-    document.body.textContent = r.value || 'No entry yet';
+  MINI.kvGet('todo', 'items').then(function (r) {
+    document.body.textContent = 'Items: ' + ((r.value || []).length);
   });
 </script>
 ```
@@ -334,8 +346,12 @@ Minimal example:
 
 - The WebView only allows same-origin HTTPS navigation (`localhost` / emulator addresses are allowed
   for local debugging); `javascript:`, `file:`, `data:`, and external domains are blocked;
-- Pages never receive the app's long-lived token, and cannot read another app's KV data (isolated by `app`);
-- `chars` returns only ids and names — never personas, memories, or chat content.
+- Pages never receive the app's long-lived token or the admin token; each page gets only its own
+  scoped 12h ticket, and server-side handlers re-check that the ticket scope matches the requested app;
+- `chars` returns only ids and names — never personas, memories, or chat content;
+- Mini-app pages escape text, use `data-idx` indices with delegated events instead of interpolating
+  data into inline JS handlers, strip the token from the address bar after load, and are protected by
+  `X-Frame-Options: SAMEORIGIN` + CSP `frame-ancestors 'self'`.
 
 ---
 
@@ -349,6 +365,65 @@ Minimal example:
 - **Judge model**: any OpenAI-compatible `/chat/completions`; defaults to opencode zen go `deepseek-v4.1-flash`. Env: `WORLD_GRAPH_KEY`, `WORLD_GRAPH_BASE` (default `https://opencode.ai/zen/go/v1`), `WORLD_GRAPH_MODEL` (`OPENCODE_GO_*` also accepted).
 - **Admin APIs** (require `X-Admin-Token`): `GET /api/position?cid=`, `GET /api/position/logs?cid=&limit=`, `POST /api/position/plan`, `POST /api/position/judge`.
 - Regression tests: `backend/test_world_graph.py` (offline).
+
+---
+
+## Security & data protection
+
+**Data security is a first-class design goal of this project.** Stories stores private chats,
+long-term memories, daily mini-app data (ledger, todo, anniversaries, location), media, and model
+API settings on infrastructure you control. The defaults are therefore **fail-closed** and minimize
+credential exposure.
+
+### Administrator login is fail-closed — administrators are locked out too
+
+- Failed admin logins are rate-limited by **source IP: 5 failures / 60 s** and **globally: 20 failures / 60 s**.
+- Once either lock is active, **every login attempt is rejected before the password is checked —
+  including a correct admin password and including the administrator account** — until the 60 s lock expires.
+  There is no administrator bypass.
+- **This is deliberate, for data safety.** It prevents an attacker who triggered the lock from continuing
+  to submit password guesses, and prefers temporarily denying admin login over risking exposure of chats,
+  memories, character data, model settings, and API keys. The accepted trade-off is a temporary 60 s
+  login availability window after abuse; wait for the lock to expire and avoid wrong attempts.
+- Already-issued, unexpired admin tokens remain valid until their **12-hour** TTL, so an active admin
+  session is not interrupted.
+- Always deploy behind nginx as shown below, replace `X-Forwarded-For` with `$remote_addr`, and never
+  expose port `8001` publicly. Lock state is in-process (this project runs a single uvicorn process).
+- Admin tokens are HMAC-SHA256 signed, valid for **12 hours**, kept in `sessionStorage` (not
+  `localStorage`, cleared when the tab closes), never placed in URLs or query strings; media URLs use
+  short-lived tickets from `/api/ticket`.
+- Admin APIs require the `X-Admin-Token` header; unauthenticated requests receive `401` **before**
+  request validation, so anonymous callers cannot probe parameter schemas.
+
+### Other security defaults
+
+- **Scoped tickets**: generic 12 h media tickets only access `/media/` and `/uploads/`; each mini app
+  gets a `mini:<app>` ticket limited to its own allow-listed KV/events and read-only `chars/weather`;
+  balance uses `scope=balance`. Normal `/api/*` endpoints accept only request headers, never query tokens
+  (legacy query `APP_TOKEN` remains accepted only for media/old client compatibility).
+- **Upload protection**: images are validated by magic bytes **and file structure** (PNG chunk/CRC,
+  JPEG SOF/SOS/EOI, GIF/WEBP/BMP/HEIC); audio/video uploads validate container headers; uploads are
+  streamed with hard size limits; user voice uploads have an independent quota (12/min, 300/day per
+  character) and temporary files are deleted when no message references them; non-inline media is
+  forced to `Content-Disposition: attachment` + `application/octet-stream`.
+- **Request limits**: body-size middleware before parsing (`/admin/login` 16 KB, `/api/mini/*` 512 KB,
+  JSON 2 MB, multipart 105 MB), password length ≤ 1024, KV nesting depth ≤ 10 and row/byte quotas,
+  duplicate-safe event window and 5000-row event cap.
+- **Security headers**: CSP (`frame-ancestors 'self'`, `connect-src 'self'`, etc.),
+  `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: no-referrer`, `Permissions-Policy`, and `Cache-Control: no-store` on admin pages;
+  nginx uses `server_tokens off`.
+- **SSRF guard (`backend/netguard.py`)**: only `http/https`, only global public IPs (blocks loopback,
+  private, CGNAT, link-local, IPv4-mapped private, reserved/multicast), redirects revalidated at every
+  hop, TCP connection pinned to the validated IP (SNI/certificate validation still uses the original
+  hostname), proxy environment variables disabled, and response byte caps on all fetched media.
+- **Secrets and keys**: API keys come only from environment variables or `0600` files; the Anysearch
+  search key is env-only and is never echoed to the browser or stored in SQLite; `search_api_key`,
+  `volc_ak/sk`, `aliyun_ak/sk` are masked in the admin API and stripped on write. Logs redact common
+  secret patterns. `secrets.env`, token secrets, and `data/` are excluded from git and Docker images.
+- **Runtime isolation**: the Docker image runs as non-root **UID/GID 10001**, contains no tests or probe
+  files, uses a pinned base-image digest, and keeps all persistent data on an explicit data volume.
+  See [Security testing](#development--tests) and `backend/test_security*.py` for regression coverage.
 
 ---
 
@@ -372,29 +447,52 @@ cd stories
 Create `secrets.env` (**never commit it**):
 
 ```ini
-STORIES_APP_TOKEN=<32-char random hex>
-ADMIN_PASSWORD=<admin password>
+STORIES_APP_TOKEN=<openssl rand -hex 16>
+ADMIN_PASSWORD=<strong admin password>
 DEEPSEEK_API_KEYS=<your key>
 ARK_API_KEY=<your key>
 DASHSCOPE_API_KEY=<your key>
 MINIMAX_API_KEY=<your key>
 MINIMAX_GROUP_ID=<your group id>
-# Optional: AI location (fold world) judge model; defaults to opencode zen go deepseek-v4.1-flash
+# Optional: set explicitly; otherwise generated with 0600 in the data directory.
+# Rotating these invalidates all admin tokens / tickets.
+# ADMIN_TOKEN_SECRET=<openssl rand -hex 32>
+# STORIES_TICKET_SECRET=<openssl rand -hex 32>
+# Optional search key: env-only, never echoed to the browser or stored in SQLite
+# ANYSEARCH_API_KEY=<your key>
+# Optional: AI location (fold world) judge model; default opencode zen go deepseek-v4.1-flash
 # WORLD_GRAPH_KEY=<your key>
 # WORLD_GRAPH_BASE=https://opencode.ai/zen/go/v1
 # WORLD_GRAPH_MODEL=deepseek-v4.1-flash
 ```
 
-Generate a token:
+Generate tokens and protect the file:
 
 ```bash
 openssl rand -hex 16
+chmod 600 secrets.env
 ```
+
+> `secrets.env` is passed with `--env-file`; it is never baked into the image. Keep it root-owned
+> with mode `600` and outside the data volume (or otherwise restricted to the operator).
 
 ### 3. Build and run
 
+The image runs as non-root **UID/GID 10001 (`stories`)**. Create the data directory and give that
+UID ownership before the first start (and after upgrading from an older root-run image):
+
 ```bash
+sudo mkdir -p /srv/stories/data
+sudo chown -R 10001:10001 /srv/stories/data
+```
+
+Build and start:
+
+```bash
+# The Dockerfile pins a base-image digest and installs only pinned Python versions.
+# Default pip index is official PyPI; build-arg lets you override it for a mirror:
 docker build -t stories-server .
+# docker build --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple -t stories-server .
 
 docker run -d --name stories-server \
   --restart unless-stopped \
@@ -404,12 +502,14 @@ docker run -d --name stories-server \
   stories-server
 ```
 
-All data lives in `/srv/stories/data`; deleting the container does not lose anything.
+All data lives in `/srv/stories/data`; deleting the container does not lose anything. If the host
+directory is not writable by UID 10001, the container will fail or be unable to write the database
+and secrets — keep the ownership above.
 
-Health check:
+Health check (every `/api/*` endpoint requires the App token):
 
 ```bash
-curl -s http://127.0.0.1:8001/api/app_version
+curl -s -H "X-App-Token: <your-app-token>" http://127.0.0.1:8001/api/app_version
 ```
 
 ### 4. Reverse proxy and HTTPS
@@ -499,6 +599,9 @@ Drop the APK into the server's `uploads/` directory and it is served at `/upload
 ### 6. Upgrade and rollback
 
 ```bash
+# The data volume stays owned by UID 10001 across upgrades
+sudo chown -R 10001:10001 /srv/stories/data
+
 # upgrade
 git pull
 docker build -t stories-server:new .
@@ -507,7 +610,8 @@ docker run -d --name stories-server --restart unless-stopped \
   -p 127.0.0.1:8001:8001 -v /srv/stories/data:/app/data \
   --env-file ./secrets.env stories-server:new
 
-# rollback: switch back to the old tag
+# rollback: switch back to the old tag (stop/remove the current container first)
+docker stop stories-server && docker rm stories-server
 docker run -d --name stories-server --restart unless-stopped \
   -p 127.0.0.1:8001:8001 -v /srv/stories/data:/app/data \
   --env-file ./secrets.env stories-server:old
@@ -525,9 +629,13 @@ Schema migrations run automatically at startup and are additive (new columns/tab
 |---|---|
 | SQLite WAL | `journal_mode=WAL` + `busy_timeout=5000` + `synchronous=NORMAL`; the log replays after a crash |
 | Single volume | Database, media, vectors, and uploads all live on the mounted volume; the container can be rebuilt anytime |
+| Non-root runtime | Image runs as UID/GID `10001`; `/srv/stories/data` must be owned by `10001:10001` |
 | Fail-fast startup | The service refuses to start without `STORIES_APP_TOKEN` — it never runs unauthenticated |
+| Fail-closed admin lock | Single-IP (5/60s) and global (20/60s) login locks reject **everyone, including administrators with the correct password**, until the 60s lock expires; deliberate data-security choice |
+| Scoped credentials | Media tickets (12h) reach only `/media/` and `/uploads/`; each mini app needs its own `mini:<app>` ticket; admin tokens live 12h in `sessionStorage` and never enter URLs |
+| Secrets at rest | `secrets.env` is `--env-file` only; token secrets are generated with mode `600`; `ANYSEARCH_API_KEY` and cloud AK/SK are env-only and never echoed/persisted |
 | Schema migrations | `ALTER TABLE` / table creation on startup; old databases upgrade in place |
-| Ticket key | Generated and persisted automatically; survives restarts and never appears in source |
+| Ticket / admin keys | Generated and persisted automatically (`data/ticket_secret`, `data/admin_token_secret`, mode `600`); survive restarts and never appear in source; rotating invalidates old tickets/tokens |
 
 ### Backup strategy (reference)
 
@@ -571,17 +679,27 @@ A backup you never restore is not a backup. Do this quarterly:
 
 ## Configuration
 
-Secret priority: **environment variables > `~/.stories_secrets.json` > `backend/secrets.local.json` > `data/secrets.json`**.
+Secret loading priority: **environment variables > `<data>/secrets.json` > `backend/secrets.local.json` > `~/.stories_secrets.json`**.
+Only the files listed here are read; later files in the file list override earlier ones. Environment variables always win.
 
 | Variable | Description |
 |---|---|
-| `STORIES_APP_TOKEN` | App access token (**required**; the service refuses to start without it) |
+| `STORIES_APP_TOKEN` | App access token (**required**; the service refuses to start without it unless `STORIES_ALLOW_NO_AUTH=1` is explicitly set for local debugging) |
 | `ADMIN_PASSWORD` | Admin console password |
-| `DEEPSEEK_API_KEYS` / `DEEPSEEK_BASES` | DeepSeek API keys (multiple keys supported) |
-| `ARK_API_KEY` | Volcengine Ark (Doubao) key |
-| `DASHSCOPE_API_KEY` / `DASHSCOPE_HOST` | Embeddings, rerank, judge models |
-| `MINIMAX_API_KEY` / `MINIMAX_GROUP_ID` | TTS and video generation |
-| `ALIYUN_AK` / `ALIYUN_SK` | Balance queries (optional) |
+| `ADMIN_TOKEN_SECRET` | Optional HMAC key for admin tokens; if unset, auto-generated as `data/admin_token_secret` with mode `600`. Changing it invalidates all admin tokens |
+| `STORIES_TICKET_SECRET` | Optional HMAC key for URL tickets; if unset, auto-generated as `data/ticket_secret` with mode `600`. Changing it invalidates all tickets |
+| `ANYSEARCH_API_KEY` | Optional Anysearch key; **env-only** — never echoed to the browser and never written to SQLite |
+| `DEEPSEEK_API_KEY` / `DEEPSEEK_API_KEYS` / `DEEPSEEK_BASES` / `DEEPSEEK_KEY_PIN` | DeepSeek official API keys and optional bases / per-character key pinning |
+| `ARK_API_KEY` / `ARK_API_KEYS` | Volcengine Ark (Doubao) key(s) |
+| `DASHSCOPE_API_KEY` / `DASHSCOPE_HOST` | DashScope embeddings, rerank, judge models |
+| `MINIMAX_API_KEY` / `MINIMAX_GROUP_ID` | MiniMax TTS and video generation |
+| `XAI_API_KEY` / `XAI_PROXY` | Optional xAI models (requires a SOCKS5 proxy) |
+| `VOLC_AK` / `VOLC_SK`, `ALIYUN_AK` / `ALIYUN_SK` | Optional balance-query credentials; env-only, masked in admin API |
+| `WORLD_GRAPH_KEY` / `WORLD_GRAPH_BASE` / `WORLD_GRAPH_MODEL` | Optional AI location judge model (`OPENCODE_GO_KEY` / `OPENCODE_GO_BASE` / `OPENCODE_GO_MODEL` also accepted) |
+| `STORIES_DATA_DIR` | Data directory (default `/app/data` in the image) |
+| `STORIES_CORS_ORIGINS` | Optional comma-separated allowed origins; empty means CORS middleware is not installed |
+| `STORIES_ALLOW_NO_AUTH` | Local debugging only; explicit `1` disables App token checks. Never set in production |
+| `STORIES_MAIL_CONF` | Optional path to the mail notification config file (see below) |
 
 ---
 
@@ -605,7 +723,9 @@ python mailer.py "Backup failed" "Job exited with code 1 on 2026-11-02"
 ```
 
 If `SMTP_PASS` or `TO` is empty the feature is disabled and no connection is attempted.
-The config file contains a password and is listed in `.gitignore` — never commit it.
+The config file contains a password and is listed in `.gitignore` — never commit it; set
+`chmod 600` on it. `STORIES_MAIL_CONF` can point to a different path, and `SMTP_*` / `TO`
+environment variables override file values.
 
 Or call it from code:
 
@@ -620,17 +740,28 @@ mailer.send("Subject", "Body")
 
 ```bash
 cd backend
-python test_smoke.py        # smoke tests
-python test_security.py     # token / ticket / upload / mini-app KV regressions
-python test_full_chain.py   # end-to-end
-python test_memory.py       # memory system
-python test_media.py        # media (offline stubs by default; RUN_MEDIA_API=1 for live calls)
-python test_admin.py        # admin API
-python test_logging.py      # logging (including secret redaction)
+python test_smoke.py          # smoke tests
+python test_security.py       # token / ticket / upload / mini-app KV regressions
+python test_security_vulns.py # Host / login-lock / header regressions
+python test_security_hardening.py # scoped tickets, voice, deep JSON, image structure, SSRF...
+python test_memory.py         # memory system
+python test_memory_regressions.py # memory/KB regression cases
+python test_media.py          # media (offline stubs by default; RUN_MEDIA_API=1 for live calls)
+python test_logging.py        # logging (including secret redaction)
+python test_mailer.py         # email notification (offline)
+python test_admin.py          # admin API
+python test_full_chain.py     # end-to-end flows
+python test_world_graph.py    # AI location graph/movement
+python test_voice_image.py    # live TTS/image paths (requires real external APIs)
 ```
 
-Tests use temporary data directories and never touch production data. `test_media.py` is offline
-by default; set `RUN_MEDIA_API=1` to hit the real image/TTS APIs.
+CI runs eight offline scripts: `test_smoke.py`, `test_security.py`, `test_security_vulns.py`,
+`test_security_hardening.py`, `test_memory.py`, `test_media.py`, `test_logging.py`, and
+`test_mailer.py`. Tests use temporary data directories and never touch production data.
+`test_media.py` is offline by default; set `RUN_MEDIA_API=1` to hit the real image/TTS APIs.
+`test_security_hardening.py` covers the fail-closed admin lock (including the administrator being
+rejected during a lock), scoped mini-app tickets, upload structure validation, voice lifecycle and
+deep-JSON handling.
 
 ---
 
@@ -716,7 +847,10 @@ code, images, or audio is used.
 ## Known limitations
 
 - Single machine, single process — no horizontal scaling (SQLite + in-process queue)
-- The admin console uses one shared password, not multi-user accounts
+- The admin console uses one shared password, not multi-user accounts. Login is **fail-closed**: after
+  5 failed attempts from one IP or 20 globally within 60 s, even the administrator with the correct
+  password is locked out until the 60 s lock expires — chosen for data security (see
+  [Security & data protection](#security--data-protection))
 - No built-in TLS — put nginx/Caddy in front
 - Model providers require your own keys, and you pay for usage
 - No character personas or assets are bundled; create your own
@@ -755,7 +889,7 @@ This repository provides a **framework** only; it ships no character prompts, pe
 |---|---|---|
 | Reminder plugin | **Prompts and keywords are empty; the feature is disabled** | Fill in the judge prompt, reminder prompt, and keywords under "Settings → Reminder"; if any is empty, nothing is injected into the model |
 | Character personas, knowledge base, corpora | **Empty** | Created and imported by the operator |
-| Built-in mini games / mini apps | Neutral | Ledger, todo, anniversaries, radio, weather |
+| Built-in mini games / mini apps | Neutral | Ledger, todo, anniversaries, radio, weather, balance |
 
 **Why empty by default**: prompts are business content and vary widely between use cases, so they are
 better left to each operator — and each operator is responsible for what they configure.
