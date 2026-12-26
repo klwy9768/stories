@@ -72,6 +72,10 @@ def _admin_secret() -> str:
             s = _secrets.token_hex(32)
             with open(path, "w", encoding="utf-8") as f:
                 f.write(s)
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
         _ADMIN_SECRET_CACHE["v"] = s
         return s
     except Exception:
@@ -129,6 +133,10 @@ def _ticket_secret() -> str:
             s = _secrets.token_hex(32)
             with open(path, "w", encoding="utf-8") as f:
                 f.write(s)
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
         _TICKET_SECRET_CACHE["v"] = s
         return s
     except Exception:

@@ -1,6 +1,9 @@
 ﻿# 数据与媒体（按目录/类型排除，不误伤图标资源）
 backend/data/
 backend/_test_*/
+backend/_*/
+admin_token_secret
+ticket_secret
 media/
 uploads/
 *.db
