@@ -3220,7 +3220,7 @@ async def upload_avatar(character_id: int = Form(...), file: UploadFile = File(.
         raise HTTPException(404, "not found")
     fname, _size, _ext = await _save_validated_upload(
         file, os.path.join(UPLOAD_DIR, "avatars"),
-        f"char_{character_id}_{int(time.time())}_{os.urandom(2).hex()}",
+        f"char_{int(time.time())}_{os.urandom(3).hex()}",
         10 * 1024 * 1024, "image")
     fpath = _avatar_path(fname)
     if not fpath:

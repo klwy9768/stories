@@ -236,10 +236,12 @@ check("settings.search_api_key_set=1 且 from=env",
       and js.get("settings", {}).get("search_api_key_from") == "env", str(js.get("settings", {}))[:120])
 r = c.post("/admin/api/settings", headers=ADM, json={"settings": {"search_api_key": "attacker-key", "reply_delay": 1.5}})
 check("保存设置成功且丢弃 search_api_key",
-      r.status_code == 200 and not (main.db.get_settings().get("search_api_key")), str(main.db.get_settings().get("search_api_key")))
+      r.status_code == 200 and not (main.db.get_settings().get("search_api_key")),
+      "status=%s present=%s" % (r.status_code, bool(main.db.get_settings().get("search_api_key"))))
 main.db.set_settings({"search_api_key": "db-leak-key"})
 check("ai._search_cfg 忽略数据库里的 search_api_key",
-      main.ai._search_cfg().get("key") == "test-search-secret-xyz", str(main.ai._search_cfg())[:120])
+      main.ai._search_cfg().get("key") == "test-search-secret-xyz",
+      "uses_env=%s" % (main.ai._search_cfg().get("key") == "test-search-secret-xyz"))
 
 print("\n[9] 前端加固静态检查")
 admin_html = open(os.path.join(HERE, "admin", "index.html"), encoding="utf-8").read()
