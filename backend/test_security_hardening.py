@@ -49,7 +49,7 @@ ADM = {"X-Admin-Token": main.ADMIN_TOKEN}
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 MP4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
 
-print("[1] 管理 API 鉴权先于参数校验 / 登录先验口令")
+print("[1] 管理 API 鉴权先于参数校验 / 登录锁优先（锁定期含管理员一律拒绝）")
 check("匿名 GET /admin/api/group/messages 缺参 -> 401 而非 422",
       c.get("/admin/api/group/messages").status_code == 401)
 check("匿名 POST /admin/api/stickers 缺表单 -> 401",
@@ -62,7 +62,12 @@ for i in range(20):
 r = main.admin_login(main.LoginIn(password="wrong"), fake_req("10.99.0.1"))
 check("全局锁内错误口令 -> 频繁提示", "频繁" in (r or {}).get("error", ""), str((r or {}).get("error")))
 r = main.admin_login(main.LoginIn(password=os.environ["ADMIN_PASSWORD"]), fake_req("10.99.0.1"))
-check("全局锁内正确口令仍可登录", r.get("ok") is True, str(r.get("ok")))
+check("全局锁内正确口令同样被拒（fail-closed）",
+      r.get("ok") is not True and "频繁" in (r or {}).get("error", ""),
+      str((r or {}).get("error")))
+main._login_fails.clear()
+r = main.admin_login(main.LoginIn(password=os.environ["ADMIN_PASSWORD"]), fake_req("10.99.0.1"))
+check("锁到期/清除后正确口令可登录", r.get("ok") is True, str(r.get("ok")))
 check("正确登录后全局锁与当前 IP 计数清除",
       main._LOGIN_GLOBAL_KEY not in main._login_fails and "10.99.0.1" not in main._login_fails,
       list(main._login_fails.keys())[-3:])

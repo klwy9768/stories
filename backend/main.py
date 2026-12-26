@@ -4101,20 +4101,19 @@ def admin_login(data: LoginIn, request: Request):
     ip = (request.client.host if request.client else "?") or "?"
     now = time.time()
     with _login_lock:
-        # 先验口令：即使全局锁已触发，真正管理员仍可登录并清理锁（避免匿名 DoS 阻断管理员）
-        if _safe_eq(data.password, ADMIN_PASSWORD):
-            _login_fails.pop(ip, None)
-            _login_fails.pop(_LOGIN_GLOBAL_KEY, None)
-            return {"ok": True, "token": _admin_token_issue()}
-        # 错误口令：容量上限（最多 500 条，淘汰最旧，防扫描把内存打爆）
+        # 容量上限：最多 500 条，淘汰最旧（防伪造来源/扫描把内存打爆）
         while len(_login_fails) >= _LOGIN_MAX_ENTRIES:
             _login_fails.popitem(last=False)
-        # 双维度检查：全局锁优先 + 单来源锁
+        # 双维度检查：全局锁优先 + 单来源锁（fail-closed：锁定期内所有人包括管理员都拒绝）
         for key in (_LOGIN_GLOBAL_KEY, ip):
             r = _login_fails.get(key)
             if r and now < r["until"]:
                 left = int(r["until"] - now) + 1
                 return {"ok": False, "error": f"尝试过于频繁，请 {left} 秒后再试"}
+        if _safe_eq(data.password, ADMIN_PASSWORD):
+            _login_fails.pop(ip, None)
+            _login_fails.pop(_LOGIN_GLOBAL_KEY, None)
+            return {"ok": True, "token": _admin_token_issue()}
         # 失败：单来源与全局计数同时累加（伪造 XFF 改 IP 也逃不过全局阈值）
         locked = False
         for key, limit in ((ip, _LOGIN_IP_LIMIT), (_LOGIN_GLOBAL_KEY, _LOGIN_GLOBAL_LIMIT)):
