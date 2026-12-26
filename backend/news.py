@@ -546,9 +546,9 @@ def _find_video_urls(html: str) -> list:
 def _resolve_cctv(pid: str):
     """央视视频接口 → (hls 播放列表)"""
     try:
-        url = f"https://vdn.apps.cntv.cn/api/getHttpVideoInfo.do?pid={pid}"
+        url = "https://vdn.apps.cntv.cn/api/getHttpVideoInfo.do?" + urllib.parse.urlencode({"pid": pid})
         req = urllib.request.Request(url, headers={"User-Agent": _UA})
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with _open_safe(req, 15) as r:
             d = json.loads(r.read().decode("utf-8", "replace"))
     except Exception:
         return []

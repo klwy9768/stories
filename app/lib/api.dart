@@ -27,6 +27,7 @@ class Api {
     const envBase = String.fromEnvironment('API_BASE');
     if (envBase.isNotEmpty) {
       apiBase = migrateBase(envBase);
+      await ensureUrlTicket();
       return;
     }
     final p = await SharedPreferences.getInstance();

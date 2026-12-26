@@ -19,8 +19,10 @@ const kWeChatTheme = Color(0xFF07C160);
 String fullUrl(String? u, {String? token}) {
   if (u == null || u.isEmpty) return '';
   if (u.startsWith('http')) return u;
+  // 只使用短时效票据，不再把长期 App Token 拼进 URL；票据未就绪时返回空串由调用方失败安全处理
+  final tok = token ?? urlTicket;
+  if (tok.isEmpty) return '';
   final sep = u.contains('?') ? '&' : '?';
-  final tok = token ?? (urlTicket.isNotEmpty ? urlTicket : appToken);
   return '$apiBase$u${sep}token=$tok';
 }
 

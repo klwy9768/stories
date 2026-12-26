@@ -22,21 +22,24 @@ class _MiniAppWebPageState extends State<MiniAppWebPage> {
   /// 只允许站内（服务器）域名导航，阻止小程序内打开任意外链
   String get _allowedHost => Uri.tryParse(apiBase)?.host ?? '';
 
-  /// 构建小程序页 URL：余额小程序需要专用 scope 票据，其余使用通用 URL 票据
+  /// 构建小程序页 URL：每个小程序都申请自己的最小作用域票据（balance / mini:<app>）
   Future<String> _buildUrl() async {
     final id = '${widget.app['id']}';
-    String? tok;
-    if (id == 'balance') {
-      final scoped = await Api.ticketForScope('balance');
-      if (scoped.isNotEmpty) tok = scoped;
-    }
-    final base = fullUrl('/miniapps/$id/index.html', token: tok);
+    final scope = id == 'balance' ? 'balance' : 'mini:$id';
+    final scoped = await Api.ticketForScope(scope);
+    if (scoped.isEmpty) return '';
+    final base = fullUrl('/miniapps/$id/index.html', token: scoped);
+    if (base.isEmpty) return '';
     return '$base&v=${Uri.encodeComponent(kAppVersion)}';
   }
 
   Future<void> _load() async {
     final url = await _buildUrl();
     if (!mounted) return;
+    if (url.isEmpty) {
+      setState(() => _failed = true);
+      return;
+    }
     await _ctl.loadRequest(Uri.parse(url));
   }
 

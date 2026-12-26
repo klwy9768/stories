@@ -32,6 +32,7 @@ from fastapi.testclient import TestClient
 
 TOKEN = "test-app-token-0123456789abcdef"
 H = {"X-App-Token": TOKEN}
+PNG = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082")
 c = TestClient(main.app)
 ok = 0
 fail = 0
@@ -60,7 +61,9 @@ check("签发票据", r.status_code == 200 and "ticket" in r.json(), str(r.json(
 ticket = r.json().get("ticket", "")
 check("票据 TTL 为 12 小时", main.TICKET_TTL == 12 * 3600, str(main.TICKET_TTL))
 
-check("票据可访问 /api/mini/chars", c.get("/api/mini/chars?token=" + ticket).status_code == 200)
+mini_ticket = c.get("/api/ticket?scope=mini:todo", headers=H).json().get("ticket", "")
+check("通用票据不能访问 /api/mini/chars", c.get("/api/mini/chars?token=" + ticket).status_code == 401)
+check("mini:todo 票据可访问 /api/mini/chars", c.get("/api/mini/chars?token=" + mini_ticket).status_code == 200)
 check("票据不能访问 /api/bootstrap",
       c.get("/api/bootstrap?token=" + ticket).status_code == 401)
 check("票据不能访问聊天接口",
@@ -88,11 +91,11 @@ check("签名被篡改判为无效", not main._ticket_valid(ticket[:-1] + ("0" i
 
 print("\n[3] 小程序 KV 上限")
 big = "x" * 200001
-r = c.post("/api/mini/kv?token=" + ticket, json={"app": "todo", "key": "items", "value": big})
+r = c.post("/api/mini/kv?token=" + mini_ticket, json={"app": "todo", "key": "items", "value": big})
 check("超过 200KB 直接报错", r.status_code == 400, str(r.status_code))
-r = c.post("/api/mini/kv?token=" + ticket, json={"app": "test", "key": "ok", "value": []})
+r = c.post("/api/mini/kv?token=" + mini_ticket, json={"app": "test", "key": "ok", "value": []})
 check("非白名单小程序命名空间被拒", r.status_code == 400, str(r.status_code))
-r = c.post("/api/mini/kv?token=" + ticket, json={"app": "todo", "key": "items", "value": []})
+r = c.post("/api/mini/kv?token=" + mini_ticket, json={"app": "todo", "key": "items", "value": []})
 check("正常大小可写入", r.status_code == 200)
 
 print("\n[4] 上传：路径穿越 / 类型 / 大小")
@@ -103,7 +106,7 @@ check("创建角色", bool(cid), str(r.json())[:80])
 if cid:
     r = c.post("/api/character/avatar", headers=H,
                data={"character_id": str(cid)},
-               files={"file": ("../../evil.txt", b"\x89PNG\r\n\x1a\n", "image/png")})
+               files={"file": ("../../evil.txt", PNG, "image/png")})
     url = (r.json() or {}).get("url", "")
     check("穿越文件名被重写", r.status_code == 200 and url.endswith(".png"), url)
     check("没有写到 avatars 目录之外",
@@ -117,7 +120,7 @@ if cid:
 
     r = c.post("/api/character/avatar", headers=H,
                data={"character_id": str(cid)},
-               files={"file": ("x.exe", b"\x89PNG\r\n\x1a\n", "application/octet-stream")})
+               files={"file": ("x.exe", PNG, "application/octet-stream")})
     check("非白名单扩展名被改写", (r.json() or {}).get("url", "").endswith(".png"),
           str(r.json())[:80])
 

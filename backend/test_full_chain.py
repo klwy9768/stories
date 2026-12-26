@@ -67,13 +67,13 @@ main.ai.generate_reply = lambda character, chat, history, user_text, image_path=
     "reply": "你终于回来啦", "photo_prompt": "", "voice": False, "sticker": None, "video_prompt": ""}
 try:
     r = c.post("/api/chat/voice", data={"character_id": cid1, "mode": "input", "duration": "2.0"},
-               files={"file": ("v.m4a", b"FAKEAUDIO", "audio/mp4")}).json()
+               files={"file": ("v.m4a", b"ID3" + b"\x00" * 64, "audio/mp4")}).json()
     check("语音转文字（input 模式）", r.get("ok") is True and r.get("text") == "宝贝我训练回来啦", str(r)[:80])
     msgs = c.get(f"/api/chat/messages?character_id={cid1}").json()["messages"]
     check("input 模式不产生消息", not any(m.get("kind") == "voice" for m in msgs))
 
     r = c.post("/api/chat/voice", data={"character_id": cid1, "mode": "send", "duration": "3.2"},
-               files={"file": ("v.m4a", b"FAKEAUDIO", "audio/mp4")}).json()
+               files={"file": ("v.m4a", b"ID3" + b"\x00" * 64, "audio/mp4")}).json()
     check("语音发送（send 模式）返回成功", r.get("ok") is True and bool(r.get("msg_id")), str(r)[:80])
     msgs = c.get(f"/api/chat/messages?character_id={cid1}").json()["messages"]
     voice_msgs = [m for m in msgs if m["role"] == "user" and m.get("kind") == "voice"]
@@ -99,7 +99,7 @@ try:
     main.media.transcribe_audio = lambda path: (_ for _ in ()).throw(AssertionError("转述关闭时不应调用转述"))
     try:
         r = c.post("/api/chat/voice", data={"character_id": cid1, "mode": "send", "duration": "2.0"},
-                   files={"file": ("v2.m4a", b"FAKEAUDIO2", "audio/mp4")}).json()
+                   files={"file": ("v2.m4a", b"ID3" + b"\x00" * 128, "audio/mp4")}).json()
         check("转述关闭：语音不识别也能发送", r.get("ok") is True and bool(r.get("msg_id")) and r.get("text") == "",
               str(r)[:100])
     finally:
@@ -706,7 +706,7 @@ import os as _os
 
 r = c.post("/api/favorites/upload",
            files=[("files", ("测试文档.txt", b"hello fav", "text/plain")),
-                  ("files", ("测试图.jpg", b"\xff\xd8\xff\xe0", "image/jpeg"))]).json()
+                  ("files", ("测试图.jpg", b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x00\xff\xd9", "image/jpeg"))]).json()
 check("收藏上传（多文件）", r.get("ok") is True and r.get("count") == 2, str(r)[:80])
 d = c.get("/api/favorites").json()
 items = [x for x in d["favorites"] if x["name"].startswith("测试")]
@@ -880,10 +880,10 @@ _sys_a2 = main.ai.build_system(main.db.get_character(cid2), main.db.get_chat(cid
 check("专属纪念日只注入本人", "角色专属纪念日" in _sys_a1 and "角色专属纪念日" not in _sys_a2)
 check("通用纪念日注入所有人", "通用纪念日" in _sys_a1 and "通用纪念日" in _sys_a2)
 
-# 事件去重按角色隔离（同文本、不同角色互不影响）
+# 事件去重按内容+时间窗口（不信任客户端可变换的 cid，同文本 90 秒内只入库一次）
 _e1 = main.db.mini_event_add("todo", "同文本事件", cid=cid1)
 _e2 = main.db.mini_event_add("todo", "同文本事件", cid=cid2)
-check("同文本不同角色的去重互不影响", bool(_e1) and bool(_e2) and _e1 != _e2, f"{_e1},{_e2}")
+check("同文本事件 90 秒内去重（不依赖角色/cid）", bool(_e1) and _e2 == 0, f"{_e1},{_e2}")
 _e3 = main.db.mini_event_add("todo", "同文本事件", cid=cid2)
 check("同角色同内容 90 秒内仍去重", _e3 == 0, str(_e3))
 

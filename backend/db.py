@@ -2022,13 +2022,12 @@ def mini_event_add(app: str, content: str, cid: int = 0) -> int:
         return 0
     cid = int(cid or 0)
     app_s = str(app or "")[:32]
-    # 去重：同 app + cid 最近 20 条且 90 秒内只记一次（原实现只看最后 1 条，A/B 交替即可绕过）
+    # 去重：同 app + 相同非空文本在 90 秒内只记一次（不依赖客户端可变换的 cid）
     cutoff = time.time() - 90
-    rows = conn.execute(
-        "SELECT content FROM mini_events WHERE app=? AND cid=? AND created_at>=? "
-        "ORDER BY id DESC LIMIT ?",
-        (app_s, cid, cutoff, MINI_EVENT_DEDUPE_WINDOW_ROWS)).fetchall()
-    if any(str(r["content"] or "") == content for r in rows):
+    dupe = conn.execute(
+        "SELECT id FROM mini_events WHERE app=? AND content=? AND created_at>=? LIMIT 1",
+        (app_s, content, cutoff)).fetchone()
+    if dupe:
         return 0
     cur = conn.execute(
         "INSERT INTO mini_events (app, content, cid, created_at) VALUES (?,?,?,?)",

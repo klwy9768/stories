@@ -50,7 +50,7 @@ def resolve_public(url: str):
     if not host:
         raise SSRFError("missing host")
     try:
-        port = u.port or (443 if scheme == "https" else 80)
+        port = u.port if u.port is not None else (443 if scheme == "https" else 80)
     except Exception:
         raise SSRFError("bad port")
     if not (1 <= port <= 65535):

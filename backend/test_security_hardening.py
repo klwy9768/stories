@@ -46,7 +46,11 @@ def fake_req(ip):
 c = TestClient(main.app, raise_server_exceptions=False)
 TOK = {"X-App-Token": os.environ["STORIES_APP_TOKEN"]}
 ADM = {"X-Admin-Token": main.ADMIN_TOKEN}
-PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+PNG = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082")
+JPEG = (b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+        b"\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00"
+        b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x00\xff\xd9")
+AUDIO = b"ID3" + b"\x00" * 64
 MP4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
 
 print("[1] 管理 API 鉴权先于参数校验 / 登录锁优先（锁定期含管理员一律拒绝）")
@@ -103,22 +107,28 @@ r = c.post("/admin/login", headers={"Content-Length": "52428800", "Content-Type"
            content=b"")
 check("413 响应也带安全头", r.status_code == 413 and r.headers.get("x-content-type-options") == "nosniff")
 
-print("\n[4] 票据范围 / query token 收紧")
+print("\n[4] 票据范围 / query token / 小程序 scope 收紧")
 ticket = c.get("/api/ticket", headers=TOK).json().get("ticket", "")
 check("App 令牌可取通用票据", bool(ticket))
 scoped = c.get("/api/ticket?scope=balance", headers=TOK).json().get("ticket", "")
 check("可取 balance 专用票据", bool(scoped) and scoped != ticket)
+mini_todo = c.get("/api/ticket?scope=mini:todo", headers=TOK).json().get("ticket", "")
+check("可取 mini:todo 专用票据", bool(mini_todo) and mini_todo != ticket)
+check("非法 scope 拒绝", c.get("/api/ticket?scope=mini:evil", headers=TOK).status_code == 400)
 check("管理令牌不再能经 query 访问普通 API",
       c.get("/api/bootstrap?token=" + main.ADMIN_TOKEN).status_code == 401)
 check("管理令牌不再能经 X-App-Token 访问普通 API",
       c.get("/api/bootstrap", headers={"X-App-Token": main.ADMIN_TOKEN}).status_code == 401)
 check("票据不能经 query 访问普通 API",
       c.get("/api/bootstrap?token=" + ticket).status_code == 401)
-check("票据可经 query 读小程序 chars",
-      c.get("/api/mini/chars?token=" + ticket).status_code == 200)
-check("票据可经请求头读小程序 chars",
-      c.get("/api/mini/chars", headers={"X-App-Token": ticket}).status_code == 200)
+check("通用票据不可读小程序 chars（query/header）",
+      c.get("/api/mini/chars?token=" + ticket).status_code == 401
+      and c.get("/api/mini/chars", headers={"X-App-Token": ticket}).status_code == 401)
+check("mini:todo 票据可读小程序 chars",
+      c.get("/api/mini/chars", headers={"X-App-Token": mini_todo}).status_code == 200)
 check("票据不可读事件列表", c.get("/api/mini/events?token=" + ticket).status_code == 401)
+check("mini:todo 票据不可读事件列表",
+      c.get("/api/mini/events?token=" + mini_todo).status_code == 401)
 check("管理令牌不可读事件列表", c.get("/api/mini/events?token=" + main.ADMIN_TOKEN).status_code == 401)
 check("App 令牌可读事件列表", c.get("/api/mini/events", headers=TOK).status_code == 200)
 orig_providers = main.mini_balance.providers
@@ -137,27 +147,54 @@ check("App 令牌可访问媒体 query", c.get("/media/probe.png?token=" + os.en
 check("通用票据可访问媒体 query", c.get("/media/probe.png?token=" + ticket).status_code == 200)
 check("管理令牌不可访问媒体 query", c.get("/media/probe.png?token=" + main.ADMIN_TOKEN).status_code == 401)
 check("balance 专用票据不可访问媒体", c.get("/media/probe.png?token=" + scoped).status_code == 401)
+check("mini:todo 票据不可访问媒体", c.get("/media/probe.png?token=" + mini_todo).status_code == 401)
 check("未来时间戳票据无效",
       not main._ticket_valid("%d.%s" % (int(time.time()) + 3600, "0" * 32)))
 
-print("\n[5] 小程序 KV 命名空间 / 配额 / 事件上限")
+print("\n[5] 小程序 KV scope/命名空间/配额/事件去重与上限")
+check("通用票据读写 KV 均 401",
+      c.get("/api/mini/kv?app=todo&key=items&token=" + ticket).status_code == 401
+      and c.post("/api/mini/kv?token=" + ticket,
+                 json={"app": "todo", "key": "items", "value": []}).status_code == 401)
 check("非法 app 写入 -> 400",
-      c.post("/api/mini/kv", headers={"X-App-Token": ticket},
+      c.post("/api/mini/kv", headers={"X-App-Token": mini_todo},
              json={"app": "../etc", "key": "x", "value": []}).status_code == 400)
 check("非法 key 写入 -> 400",
-      c.post("/api/mini/kv", headers={"X-App-Token": ticket},
+      c.post("/api/mini/kv", headers={"X-App-Token": mini_todo},
              json={"app": "todo", "key": "evil", "value": []}).status_code == 400)
 check("错误顶层类型 -> 400",
-      c.post("/api/mini/kv", headers={"X-App-Token": ticket},
+      c.post("/api/mini/kv", headers={"X-App-Token": mini_todo},
              json={"app": "todo", "key": "items", "value": {"x": 1}}).status_code == 400)
+check("深嵌套 KV 值 -> 400",
+      c.post("/api/mini/kv", headers={"X-App-Token": mini_todo},
+             json={"app": "todo", "key": "items", "value": [[[[[[[[[[[[[]]]]]]]]]]]]]}).status_code == 400)
 check("合法 todo/items 写入 -> 200",
-      c.post("/api/mini/kv", headers={"X-App-Token": ticket},
+      c.post("/api/mini/kv", headers={"X-App-Token": mini_todo},
              json={"app": "todo", "key": "items", "value": []}).status_code == 200)
+check("mini:todo 票据不可读 ledger KV（403）",
+      c.get("/api/mini/kv?app=ledger&key=items", headers={"X-App-Token": mini_todo}).status_code == 403)
+check("mini:todo 票据不可写 ledger KV（403）",
+      c.post("/api/mini/kv", headers={"X-App-Token": mini_todo},
+             json={"app": "ledger", "key": "items", "value": []}).status_code == 403)
+check("mini:todo 票据可写自身事件",
+      c.post("/api/mini/events", headers={"X-App-Token": mini_todo},
+             json={"app": "todo", "content": "scope 事件", "cid": 0}).status_code == 200)
+check("mini:todo 票据不可写 ledger 事件（403）",
+      c.post("/api/mini/events", headers={"X-App-Token": mini_todo},
+             json={"app": "ledger", "content": "越权事件", "cid": 0}).status_code == 403)
 ad = main.db.mini_event_add
 e1 = ad("todo", "A", 0)
 e2 = ad("todo", "B", 0)
-e3 = ad("todo", "A", 0)
-check("事件 A/B/A 第三次被 90s 窗口去重", bool(e1) and bool(e2) and e3 == 0, "%s %s %s" % (e1, e2, e3))
+e3 = ad("todo", "A", 1)
+check("事件 A/B/A 即使换 cid 也被 90s 窗口去重", bool(e1) and bool(e2) and e3 == 0, "%s %s %s" % (e1, e2, e3))
+conn = main.db.get_conn()
+conn.execute("DELETE FROM mini_events")
+conn.commit()
+for i in range(25):
+    c.post("/api/mini/events", headers={"X-App-Token": mini_todo},
+           json={"app": "todo", "content": "same-content", "cid": i})
+cnt_same = int(conn.execute("SELECT COUNT(*) AS c FROM mini_events WHERE content='same-content'").fetchone()["c"])
+check("相同 content 变化 cid 25 次仅入库 1 条", cnt_same == 1, cnt_same)
 conn = main.db.get_conn()
 conn.execute("DELETE FROM mini_kv")
 conn.commit()
@@ -181,13 +218,16 @@ check("事件表行数硬上限滚动保留", cnt == main.db.MINI_EVENTS_MAX_ROW
 conn.execute("DELETE FROM mini_events")
 conn.commit()
 
-print("\n[6] 上传魔数 / 流式 / 静态下载处置")
+print("\n[6] 上传魔数/结构 / 流式 / 语音生命周期 / 静态下载处置")
 r = c.post("/api/character/save", headers=TOK, json={"name": "安全加固测试"})
 cid = (r.json() or {}).get("id")
 check("创建角色", bool(cid), str(r.json())[:80])
 r = c.post("/api/character/avatar", headers=TOK, data={"character_id": str(cid)},
            files={"file": ("evil.svg", b"<script>alert(1)</script>", "image/svg+xml")})
 check("伪图片头像（<script>）-> 400", r.status_code == 400, str(r.text)[:100])
+r = c.post("/api/character/avatar", headers=TOK, data={"character_id": str(cid)},
+           files={"file": ("poly.png", b"\x89PNG\r\n\x1a\n<script>alert(9)</script>", "image/png")})
+check("PNG 魔数前缀 + 脚本伪图 -> 400", r.status_code == 400, str(r.text)[:100])
 r = c.post("/api/character/avatar", headers=TOK, data={"character_id": str(cid)},
            files={"file": ("good.png", PNG, "image/png")})
 check("合法 PNG 头像 -> 200", r.status_code == 200 and (r.json() or {}).get("url", "").endswith(".png"), str(r.text)[:100])
@@ -197,12 +237,55 @@ check("伪聊天图片 -> 400", r.status_code == 400, str(r.text)[:100])
 r = c.post("/api/chat/send_image", headers=TOK, data={"character_id": str(cid)},
            files={"file": ("x.jpg", PNG, "image/jpeg")})
 check("合法聊天图片 -> 200", r.status_code == 200 and (r.json() or {}).get("url", "").endswith(".png"), str(r.text)[:100])
+r = c.post("/api/chat/send_image", headers=TOK, data={"character_id": str(cid)},
+           files={"file": ("x.jpg", JPEG, "image/jpeg")})
+check("合法 JPEG 聊天图片 -> 200", r.status_code == 200 and (r.json() or {}).get("url", "").endswith(".jpg"), str(r.text)[:100])
 r = c.post("/api/chat/send_video", headers=TOK, data={"character_id": str(cid)},
            files={"file": ("v.mp4", b"\x00" * 2048, "video/mp4")})
 check("伪造视频容器 -> 400", r.status_code == 400, str(r.text)[:100])
 r = c.post("/api/chat/send_video", headers=TOK, data={"character_id": str(cid)},
            files={"file": ("v.mp4", MP4, "video/mp4")})
 check("合法 ftyp 视频 -> 200", r.status_code == 200 and (r.json() or {}).get("url", "").endswith(".mp4"), str(r.text)[:100])
+udir = os.path.join(TEST_DATA, "media", "user")
+os.makedirs(udir, exist_ok=True)
+before_voice = set(os.listdir(udir))
+r = c.post("/api/chat/voice", headers=TOK,
+           data={"character_id": str(cid), "mode": "input", "duration": "1.0"},
+           files={"file": ("voice.mp3", b"<script>alert('voice')</script>", "audio/mpeg")})
+check("伪语音（<script>）-> 400 且不落盘",
+      r.status_code == 400 and set(os.listdir(udir)) == before_voice, str(r.text)[:100])
+orig_trans = main.media.transcribe_audio
+try:
+    main.media.transcribe_audio = lambda p: "测试转写"
+    r = c.post("/api/chat/voice", headers=TOK,
+               data={"character_id": str(cid), "mode": "input", "duration": "1.0"},
+               files={"file": ("voice.mp3", AUDIO, "audio/mpeg")})
+    check("mode=input 转写成功返回文本且临时文件已删",
+          r.status_code == 200 and r.json().get("text") == "测试转写" and set(os.listdir(udir)) == before_voice,
+          str(r.json())[:100])
+    main.media.transcribe_audio = lambda p: ""
+    r = c.post("/api/chat/voice", headers=TOK,
+               data={"character_id": str(cid), "mode": "input", "duration": "1.0"},
+               files={"file": ("voice.mp3", AUDIO, "audio/mpeg")})
+    check("mode=input 转写失败临时文件已删",
+          r.status_code == 200 and r.json().get("ok") is False and set(os.listdir(udir)) == before_voice,
+          str(r.json())[:100])
+finally:
+    main.media.transcribe_audio = orig_trans
+main._USER_VOICE_RATE.clear()
+orig_trans = main.media.transcribe_audio
+main.media.transcribe_audio = lambda p: "ok"
+try:
+    codes = []
+    for _i in range(14):
+        rr = c.post("/api/chat/voice", headers=TOK,
+                    data={"character_id": str(cid), "mode": "input", "duration": "1.0"},
+                    files={"file": ("voice.mp3", AUDIO, "audio/mpeg")})
+        codes.append(rr.status_code)
+    check("语音高频触发 429（独立配额）", 429 in codes and codes.count(200) <= 12, str(codes))
+finally:
+    main.media.transcribe_audio = orig_trans
+    main._USER_VOICE_RATE.clear()
 r = c.post("/api/favorites/upload", headers=TOK,
            files=[("files", ("说明.txt", b"<script>alert(3)</script>", "text/plain"))])
 fav = (r.json() or {}).get("items", [{}])[0]
@@ -226,9 +309,19 @@ check("朋友圈合法图可发", (r.json() or {}).get("ok") is True, str(r.json
 print("\n[7] SSRF 地址判定")
 for u in ("http://100.64.0.1/", "http://[::ffff:100.64.0.1]/", "ftp://example.com/",
           "http://127.0.0.1/", "http://169.254.169.254/", "http://[::ffff:127.0.0.1]/",
-          "file:///etc/passwd", "http://10.0.0.1/"):
+          "file:///etc/passwd", "http://10.0.0.1/", "http://1.1.1.1:0/"):
     check("拒绝 %s" % u, main.news._host_public(u) is False)
 check("允许公网字面 IP", main.news._host_public("http://1.1.1.1/") is True)
+
+print("\n[7b] 深嵌套 JSON 健壮性（422 而非 500）")
+deep_body = '{"password":' + '[' * 1200 + ']' * 1200 + '}'
+r = c.post("/admin/login", headers={"Content-Type": "application/json"}, content=deep_body)
+check("登录深嵌套 JSON -> 400/422 而非 500", r.status_code in (400, 422), r.status_code)
+main.db.mini_kv_set("todo", "items", "[" * 1500 + "]" * 1500)
+r = c.get("/api/mini/kv?app=todo&key=items", headers=TOK)
+check("读取历史深嵌套 KV 不 500（降级 null）", r.status_code == 200 and r.json().get("value") is None,
+      "%s %s" % (r.status_code, str(r.text)[:60]))
+main.db.mini_kv_set("todo", "items", "[]")
 
 print("\n[8] search_api_key 不回显/不入库")
 r = c.get("/admin/api/settings", headers=ADM)

@@ -16,11 +16,14 @@ import threading
 from collections import OrderedDict
 import time
 import urllib.request
+import zlib
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import FastAPI, Request, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import RedirectResponse, PlainTextResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
@@ -145,7 +148,7 @@ def _ticket_secret() -> str:
         return _TICKET_SECRET_CACHE["v"]
 
 
-_TICKET_SCOPE_RE = re.compile(r"^[a-z0-9_-]{1,16}$")
+_TICKET_SCOPE_RE = re.compile(r"^[a-z0-9_-]{1,16}(?::[a-z0-9_-]{1,16})?$")
 
 
 def _ticket_issue(scope: str = ""):
@@ -191,13 +194,12 @@ def _ticket_valid(tok: str, scope: str | None = None) -> bool:
     return True if scope is None else got == scope
 
 
-# 票据权限：只允许媒体/上传与小程序必要只读/读写接口；余额、事件列表等敏感接口必须 App/管理令牌。
-_TICKET_MINI_PATHS = {
-    ("GET", "/api/mini/kv"), ("POST", "/api/mini/kv"),
-    ("POST", "/api/mini/events"),
-    ("GET", "/api/mini/chars"),
-    ("GET", "/api/mini/weather"),
-}
+# 票据权限（最小作用域）：
+# - 通用票据 scope=''：只允许 /media/、/uploads/ 媒体资源，不再能读写任何小程序数据；
+# - balance 票据：只允许 GET /api/mini/balance；
+# - mini:<app> 票据：只允许对应 app 的 KV/事件（handler 内再次核对 app）及只读 chars/weather。
+_TICKET_MINI_APPS = frozenset(("todo", "ledger", "anniversary", "weather", "radio"))
+_TICKET_MINI_READ_PATHS = {("GET", "/api/mini/chars"), ("GET", "/api/mini/weather")}
 
 
 def _ticket_allows(tok: str, path: str, method: str = "GET") -> bool:
@@ -208,11 +210,18 @@ def _ticket_allows(tok: str, path: str, method: str = "GET") -> bool:
     method = str(method or "GET").upper()
     if scope == "balance":
         return path == "/api/mini/balance" and method == "GET"
+    if scope.startswith("mini:"):
+        app = scope.split(":", 1)[1]
+        if app not in _TICKET_MINI_APPS:
+            return False
+        if path == "/api/mini/kv" and method in ("GET", "POST"):
+            return True
+        if path == "/api/mini/events" and method == "POST":
+            return True
+        return (method, path) in _TICKET_MINI_READ_PATHS
     if scope:
         return False
-    if path.startswith("/media/") or path.startswith("/uploads/"):
-        return True
-    return (method, path) in _TICKET_MINI_PATHS
+    return path.startswith("/media/") or path.startswith("/uploads/")
 
 
 def _ticket_path_ok(path: str) -> bool:
@@ -264,6 +273,19 @@ else:
 db.init_db()
 
 app = FastAPI(title="Stories Server", version=APP_VERSION, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.exception_handler(RequestValidationError)
+async def _safe_validation_exception_handler(request: Request, exc: RequestValidationError):
+    """过滤校验错误里的原始 input/url（防深嵌套 JSON 让 jsonable_encoder 递归爆栈 500，并避免回显输入）。"""
+    detail = []
+    for err in exc.errors():
+        if not isinstance(err, dict):
+            continue
+        detail.append({k: v for k, v in err.items() if k not in ("input", "url")})
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(detail)})
+
+
 # CORS：默认关闭（App 为原生请求、管理页同源，均不需要跨域）。
 # 如需从其他网页调用，可配置 STORIES_CORS_ORIGINS=https://example.com,http://localhost:3000
 _cors_origins = [o.strip() for o in (os.environ.get("STORIES_CORS_ORIGINS") or "").split(",") if o.strip()]
@@ -1631,6 +1653,131 @@ def _sniff_audio_ext(head: bytes) -> str:
     return ""
 
 
+def _verify_image_file(path: str, ext: str) -> bool:
+    """结构级图片校验（不依赖第三方库）：拦截“合法魔数 + 垃圾/脚本正文”的伪图。"""
+    try:
+        size = os.path.getsize(path)
+        if ext == ".png":
+            if size < 45:
+                return False
+            with open(path, "rb") as f:
+                if f.read(8) != b"\x89PNG\r\n\x1a\n":
+                    return False
+                pos = 8
+                seen_ihdr = seen_idat = seen_iend = False
+                while pos + 12 <= size:
+                    f.seek(pos)
+                    hdr = f.read(8)
+                    if len(hdr) != 8:
+                        return False
+                    n = int.from_bytes(hdr[:4], "big")
+                    typ = hdr[4:8]
+                    if n > 16 * 1024 * 1024 or pos + 12 + n > size:
+                        return False
+                    data = f.read(n)
+                    crc_b = f.read(4)
+                    if len(data) != n or len(crc_b) != 4:
+                        return False
+                    if (zlib.crc32(typ + data) & 0xFFFFFFFF) != int.from_bytes(crc_b, "big"):
+                        return False
+                    if not seen_ihdr:
+                        if typ != b"IHDR" or n != 13:
+                            return False
+                        w = int.from_bytes(data[0:4], "big")
+                        h = int.from_bytes(data[4:8], "big")
+                        if w <= 0 or h <= 0:
+                            return False
+                        seen_ihdr = True
+                    elif typ == b"IDAT":
+                        seen_idat = True
+                    elif typ == b"IEND":
+                        seen_iend = True
+                        pos += 12 + n
+                        break
+                    pos += 12 + n
+                return seen_ihdr and seen_idat and seen_iend and pos == size
+        if ext == ".jpg":
+            if size < 20:
+                return False
+            with open(path, "rb") as f:
+                if f.read(3) != b"\xff\xd8\xff":
+                    return False
+                f.seek(-2, os.SEEK_END)
+                if f.read(2) != b"\xff\xd9":
+                    return False
+                pos = 2
+                seen_sof = seen_sos = False
+                while pos < size - 2:
+                    f.seek(pos)
+                    b = f.read(1)
+                    if b != b"\xff":
+                        return False
+                    while b == b"\xff":
+                        b = f.read(1)
+                        if not b:
+                            return False
+                    marker = b[0]
+                    if marker in (0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9):
+                        pos = f.tell()
+                        continue
+                    lb = f.read(2)
+                    if len(lb) != 2:
+                        return False
+                    seglen = int.from_bytes(lb, "big")
+                    if seglen < 2:
+                        return False
+                    if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                                  0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                        seen_sof = True
+                    if marker == 0xDA:
+                        seen_sos = True
+                        break
+                    nxt = f.tell() - 2 + seglen
+                    if nxt <= pos or nxt > size:
+                        return False
+                    pos = nxt
+                return seen_sof and seen_sos
+        if ext == ".gif":
+            if size < 14:
+                return False
+            with open(path, "rb") as f:
+                h = f.read(13)
+                f.seek(-1, os.SEEK_END)
+                trailer = f.read(1)
+            return (len(h) == 13 and h[:6] in (b"GIF87a", b"GIF89a")
+                    and int.from_bytes(h[6:8], "little") > 0
+                    and int.from_bytes(h[8:10], "little") > 0 and trailer == b";")
+        if ext == ".webp":
+            if size < 20:
+                return False
+            with open(path, "rb") as f:
+                h = f.read(16)
+            return (len(h) == 16 and h[:4] == b"RIFF"
+                    and int.from_bytes(h[4:8], "little") + 8 == size
+                    and h[8:12] == b"WEBP" and h[12:16] in (b"VP8 ", b"VP8L", b"VP8X"))
+        if ext == ".bmp":
+            if size < 26:
+                return False
+            with open(path, "rb") as f:
+                h = f.read(26)
+            if len(h) != 26 or h[:2] != b"BM":
+                return False
+            fsize = int.from_bytes(h[2:6], "little")
+            off = int.from_bytes(h[10:14], "little")
+            dib = int.from_bytes(h[14:18], "little")
+            return 26 <= fsize <= size and 14 <= off < size and dib >= 12
+        if ext == ".heic":
+            if size < 16:
+                return False
+            with open(path, "rb") as f:
+                h = f.read(12)
+            return len(h) == 12 and h[4:8] == b"ftyp" and h[8:12] in (
+                b"heic", b"heix", b"hevc", b"hevx", b"mif1")
+        return False
+    except Exception:
+        return False
+
+
 async def _save_validated_upload(f: UploadFile, dir_path: str, prefix: str, limit: int,
                                  kind: str = "image", image_limit: int | None = None):
     """流式校验并落盘上传文件，返回 (文件名, 字节数, 嗅探扩展名)。
@@ -1695,6 +1842,12 @@ async def _save_validated_upload(f: UploadFile, dir_path: str, prefix: str, limi
         except Exception:
             pass
         raise HTTPException(400, "保存文件失败")
+    if ext in _IMAGE_UPLOAD_EXTS and not _verify_image_file(path, ext):
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+        raise HTTPException(400, "文件内容不是有效图片")
     return fname, total, ext
 
 
@@ -3039,6 +3192,11 @@ def api_ticket(scope: str = ""):
     有效期 12h；scope=balance 为余额小程序专用，普通票据不能访问余额接口。"""
     scope = (scope or "").strip()
     if scope and not _TICKET_SCOPE_RE.match(scope):
+        raise HTTPException(400, "bad scope")
+    if scope.startswith("mini:"):
+        if scope.split(":", 1)[1] not in _TICKET_MINI_APPS:
+            raise HTTPException(400, "bad scope")
+    elif scope not in ("", "balance"):
         raise HTTPException(400, "bad scope")
     tok, exp = _ticket_issue(scope)
     return {"ticket": tok, "exp": exp, "ttl": TICKET_TTL, "scope": scope}
@@ -5094,45 +5252,81 @@ if os.path.isdir(ADMIN_DIR):
 
 # ============ 语音消息（用户发语音：模型转述 → 发送 / 仅转文字） ============
 
+_USER_VOICE_RATE_LOCK = threading.Lock()
+_USER_VOICE_RATE = OrderedDict()      # cid -> {day, day_n, hits[]}，最多 500 条
+_USER_VOICE_MAX_MIN = 12              # 单角色每分钟最多 12 次上传/转写
+_USER_VOICE_MAX_DAY = 300             # 单角色每天最多 300 次
+
+
+def _user_voice_rate_ok(cid: int) -> bool:
+    now = time.time()
+    day = time.strftime("%Y%m%d", time.localtime(now))
+    with _USER_VOICE_RATE_LOCK:
+        rec = _USER_VOICE_RATE.pop(cid, None)
+        if not rec or rec.get("day") != day:
+            rec = {"day": day, "day_n": 0, "hits": []}
+        hits = [t for t in rec["hits"] if now - t < 60]
+        if len(hits) >= _USER_VOICE_MAX_MIN or int(rec["day_n"]) >= _USER_VOICE_MAX_DAY:
+            rec["hits"] = hits
+            _USER_VOICE_RATE[cid] = rec
+            return False
+        hits.append(now)
+        rec["hits"] = hits
+        rec["day_n"] = int(rec["day_n"]) + 1
+        _USER_VOICE_RATE[cid] = rec
+        _USER_VOICE_RATE.move_to_end(cid)
+        while len(_USER_VOICE_RATE) > 500:
+            _USER_VOICE_RATE.popitem(last=False)
+    return True
+
+
 @app.post("/api/chat/voice")
 async def chat_voice(character_id: int = Form(...), mode: str = Form("send"),
                      duration: float = Form(0), file: UploadFile = File(...)):
     c = db.get_character(character_id)
     if not c:
         raise HTTPException(404, "not found")
-    if _upload_too_big(file, 10 * 1024 * 1024):
-        raise HTTPException(400, "语音文件太大（>10MB）")
-    data = await file.read()
-    if not data:
-        raise HTTPException(400, "空文件")
-    ext = os.path.splitext(file.filename or "")[1].lower() or ".m4a"
-    if ext not in (".m4a", ".aac", ".mp3", ".wav", ".ogg", ".amr", ".opus", ".mp4"):
-        ext = ".m4a"
-    url = media.save_user_audio(data, ext)
-    fs = media.media_fs_path(url)
-    chat = db.get_chat(character_id)
-    voice_desc = ai._voice_desc_enabled(chat)
-    # 录完才处理：转文字输入模式必须有文本；发送模式下按"语音转述"开关决定是否转述
-    text = ""
-    if mode == "input" or voice_desc:
-        text = await run_in_threadpool(media.transcribe_audio, fs) if fs else ""
-    if mode == "input":
-        if not text:
+    if not _user_voice_rate_ok(character_id):
+        raise HTTPException(429, "语音发送太频繁，请稍后再试")
+    # 魔数嗅探 + 流式 10MB 硬限制 + 随机安全文件名（非音频头直接 400，不落盘）
+    fname, _size, _ext = await _save_validated_upload(
+        file, media.USER_DIR, f"user_voice_{int(time.time())}_{os.urandom(3).hex()}",
+        10 * 1024 * 1024, "audio")
+    url = f"/media/user/{fname}"
+    fs = media.media_fs_path(url) or ""
+    keep_file = False
+    try:
+        chat = db.get_chat(character_id)
+        voice_desc = ai._voice_desc_enabled(chat)
+        # 录完才处理：转文字输入模式必须有文本；发送模式下按"语音转述"开关决定是否转述
+        text = ""
+        if mode == "input" or voice_desc:
+            text = await run_in_threadpool(media.transcribe_audio, fs) if fs else ""
+        if mode == "input":
+            # 纯转文字：文件不建消息引用，finally 立即删除
+            if not text:
+                return {"ok": False, "error": "没听清，再说一次？"}
+            return {"ok": True, "text": text}
+        if not text and voice_desc:
             return {"ok": False, "error": "没听清，再说一次？"}
-        return {"ok": True, "text": text}
-    if not text and voice_desc:
-        return {"ok": False, "error": "没听清，再说一次？"}
-    msg_id = db.add_message(character_id, "user", "voice", text, url, float(duration or 0))
-    # 原子取走未发出的分段并清空其余延迟任务（原 pop+clear 两步存在并发窗口）
-    _left, _dropped_voice = db.take_script_pending_and_clear(character_id)
-    for _ in range(_dropped_voice):  # 被丢弃的语音任务退还预留额度，避免配额被静默吞掉
-        _voice_quota_refund(character_id)
-    if _left:  # 补发合并文本
-        db.add_pending(character_id, _left, kind="script", ts=time.time())
-    _wake_cancel(character_id)
-    db.add_pending(character_id, text or "（语音）", kind="reply", ts=time.time(), ref_id=msg_id)
-    _log(f"[chat] 用户 -> {c['name']}: [语音{'转述' if text else '直听'}] {(text or '（原音频交给模型）')[:30]}")
-    return {"ok": True, "text": text, "url": url, "msg_id": msg_id}
+        msg_id = db.add_message(character_id, "user", "voice", text, url, float(duration or 0))
+        keep_file = True  # 已建立 messages.media_url 引用
+        # 原子取走未发出的分段并清空其余延迟任务（原 pop+clear 两步存在并发窗口）
+        _left, _dropped_voice = db.take_script_pending_and_clear(character_id)
+        for _ in range(_dropped_voice):  # 被丢弃的语音任务退还预留额度，避免配额被静默吞掉
+            _voice_quota_refund(character_id)
+        if _left:  # 补发合并文本
+            db.add_pending(character_id, _left, kind="script", ts=time.time())
+        _wake_cancel(character_id)
+        db.add_pending(character_id, text or "（语音）", kind="reply", ts=time.time(), ref_id=msg_id)
+        _log(f"[chat] 用户 -> {c['name']}: [语音{'转述' if text else '直听'}] {(text or '（原音频交给模型）')[:30]}")
+        return {"ok": True, "text": text, "url": url, "msg_id": msg_id}
+    finally:
+        if not keep_file and fs:
+            try:
+                os.remove(fs)
+            except Exception:
+                pass
 
 
 # ============ 群聊（Groups） ============
@@ -5880,6 +6074,43 @@ def _mini_kv_ns_ok(app: str, key: str) -> bool:
                 and key in _MINI_KV_ALLOWED.get(app, set()))
 
 
+def _kv_depth_ok(v, max_depth: int = 10, max_nodes: int = 20000) -> bool:
+    """迭代检查 KV 嵌套深度/节点数，避免深嵌套导致响应用 jsonable_encoder 递归 500。"""
+    stack = [(v, 1)]
+    nodes = 0
+    while stack:
+        x, d = stack.pop()
+        nodes += 1
+        if nodes > max_nodes or d > max_depth:
+            return False
+        if isinstance(x, dict):
+            for y in x.values():
+                stack.append((y, d + 1))
+        elif isinstance(x, list):
+            for y in x:
+                stack.append((y, d + 1))
+    return True
+
+
+def _mini_request_source_ok(request: Request, app: str) -> bool:
+    """校验调用方是否有权操作该 app：App/管理令牌放行；票据必须是 scope=mini:<app>。"""
+    if not APP_TOKEN:
+        return True
+    admin_h = request.headers.get("X-Admin-Token", "")
+    if admin_h and _admin_token_valid(admin_h):
+        return True
+    app_h = request.headers.get("X-App-Token", "")
+    if app_h and _safe_eq(app_h, APP_TOKEN):
+        return True
+    for cand in (app_h, request.query_params.get("token", "")):
+        if not cand:
+            continue
+        scope, ok = _ticket_info(cand)
+        if ok and scope == "mini:%s" % app:
+            return True
+    return False
+
+
 class MiniKvIn(BaseModel):
     app: str = Field("", max_length=32)
     key: str = Field("", max_length=64)
@@ -5888,7 +6119,7 @@ class MiniKvIn(BaseModel):
 
 @app.get("/api/mini/chars")
 def mini_chars():
-    """小程序用：只返回角色 id/name（票据可访问；不暴露完整 bootstrap）"""
+    """小程序用：只返回角色 id/name（需 App/管理令牌或 mini 作用域票据；不暴露完整 bootstrap）"""
     try:
         rows = db.list_characters()
     except Exception:
@@ -5897,28 +6128,38 @@ def mini_chars():
 
 
 @app.get("/api/mini/kv")
-def mini_kv_read(app: str = "", key: str = ""):
+def mini_kv_read(request: Request, app: str = "", key: str = ""):
     if not _mini_kv_ns_ok(app, key):
         raise HTTPException(400, "invalid mini kv namespace")
+    if not _mini_request_source_ok(request, app):
+        raise HTTPException(403, "ticket scope mismatch")
     raw = db.mini_kv_get(app, key)
     val = None
     if raw:
         try:
             val = _json.loads(raw)
+        except RecursionError:
+            val = None
         except Exception:
             val = raw
+    if val is not None and not _kv_depth_ok(val):
+        val = None
     return {"value": val}
 
 
 @app.post("/api/mini/kv")
-def mini_kv_write(data: MiniKvIn):
+def mini_kv_write(request: Request, data: MiniKvIn):
     app = (data.app or "")
     key = (data.key or "")
     if not _mini_kv_ns_ok(app, key):
         raise HTTPException(400, "invalid mini kv namespace")
+    if not _mini_request_source_ok(request, app):
+        raise HTTPException(403, "ticket scope mismatch")
     shape = _MINI_KV_SHAPES.get((app, key))
     if shape is not None and not isinstance(data.value, shape):
         raise HTTPException(400, "invalid mini kv value")
+    if not _kv_depth_ok(data.value):
+        raise HTTPException(400, "value nested too deep")
     try:
         raw = _json.dumps(data.value, ensure_ascii=False)
     except Exception:
@@ -5949,10 +6190,12 @@ def mini_events_read(limit: int = 20, days: int = 7):
 
 
 @app.post("/api/mini/events")
-def mini_events_write(data: MiniEventIn):
+def mini_events_write(request: Request, data: MiniEventIn):
     app = (data.app or "")
     if not _MINI_APP_RE.match(app) or app not in _MINI_EVENT_APPS:
         raise HTTPException(400, "invalid mini event app")
+    if not _mini_request_source_ok(request, app):
+        raise HTTPException(403, "ticket scope mismatch")
     content = (data.content or "").strip()
     if not content:
         raise HTTPException(400, "content required")
