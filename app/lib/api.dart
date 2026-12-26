@@ -74,6 +74,22 @@ class Api {
     if (!urlTicketUsable) await refreshUrlTicket();
   }
 
+  /// 获取指定用途的短时效票据（如余额小程序 scope=balance）
+  static Future<String> ticketForScope(String scope) async {
+    try {
+      final q = scope.isEmpty ? '' : '?scope=${Uri.encodeQueryComponent(scope)}';
+      final r = await http
+          .get(Uri.parse('$apiBase/api/ticket$q'), headers: {'X-App-Token': appToken})
+          .timeout(const Duration(seconds: 20));
+      if (r.statusCode < 200 || r.statusCode >= 300) return '';
+      final d = (json.decode(utf8.decode(r.bodyBytes)) as Map).cast<String, dynamic>();
+      return '${d['ticket'] ?? ''}'.trim();
+    } catch (e, st) {
+      Log.error('api', '获取 scoped URL 票据失败: $e', st);
+      return '';
+    }
+  }
+
   static Map<String, String> get _headers => {
         'Content-Type': 'application/json',
         'X-App-Token': appToken,

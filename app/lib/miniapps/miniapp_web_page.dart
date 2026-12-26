@@ -22,11 +22,22 @@ class _MiniAppWebPageState extends State<MiniAppWebPage> {
   /// 只允许站内（服务器）域名导航，阻止小程序内打开任意外链
   String get _allowedHost => Uri.tryParse(apiBase)?.host ?? '';
 
-  String get _url {
+  /// 构建小程序页 URL：余额小程序需要专用 scope 票据，其余使用通用 URL 票据
+  Future<String> _buildUrl() async {
     final id = '${widget.app['id']}';
-    // fullUrl 会自动带上 token（小程序页 JS 从 query 读取，用于调用 /api）
-    final base = fullUrl('/miniapps/$id/index.html');
+    String? tok;
+    if (id == 'balance') {
+      final scoped = await Api.ticketForScope('balance');
+      if (scoped.isNotEmpty) tok = scoped;
+    }
+    final base = fullUrl('/miniapps/$id/index.html', token: tok);
     return '$base&v=${Uri.encodeComponent(kAppVersion)}';
+  }
+
+  Future<void> _load() async {
+    final url = await _buildUrl();
+    if (!mounted) return;
+    await _ctl.loadRequest(Uri.parse(url));
   }
 
   @override
@@ -55,8 +66,8 @@ class _MiniAppWebPageState extends State<MiniAppWebPage> {
           }
           return NavigationDecision.prevent;
         },
-      ))
-      ..loadRequest(Uri.parse(_url));
+      ));
+    _load();
   }
 
   void _reload() {
@@ -64,7 +75,7 @@ class _MiniAppWebPageState extends State<MiniAppWebPage> {
       _failed = false;
       _progress = 0;
     });
-    _ctl.loadRequest(Uri.parse(_url));
+    _load();
   }
 
   Future<void> _goBackOrClose() async {

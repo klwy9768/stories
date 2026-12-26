@@ -52,8 +52,8 @@ class _Resp:
     def __init__(self, payload):
         self._payload = payload
 
-    def read(self):
-        return self._payload
+    def read(self, n=-1):
+        return self._payload if n is None or n < 0 else self._payload[:n]
 
     def __enter__(self):
         return self
@@ -107,7 +107,9 @@ else:
     print("[1] MiniMax TTS（离线桩）")
     _orig = media.urllib.request.urlopen
     _orig_emo = media._tts_choose_emotion
+    _orig_open_safe = media.netguard.open_safe
     media.urllib.request.urlopen = _fake_urlopen
+    media.netguard.open_safe = _fake_urlopen
     media._tts_choose_emotion = lambda text, context="": "neutral"  # 离线：不走判定模型
     try:
         t0 = time.time()

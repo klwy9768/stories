@@ -88,9 +88,11 @@ check("签名被篡改判为无效", not main._ticket_valid(ticket[:-1] + ("0" i
 
 print("\n[3] 小程序 KV 上限")
 big = "x" * 200001
-r = c.post("/api/mini/kv?token=" + ticket, json={"app": "test", "key": "big", "value": big})
+r = c.post("/api/mini/kv?token=" + ticket, json={"app": "todo", "key": "items", "value": big})
 check("超过 200KB 直接报错", r.status_code == 400, str(r.status_code))
-r = c.post("/api/mini/kv?token=" + ticket, json={"app": "test", "key": "ok", "value": "x" * 100})
+r = c.post("/api/mini/kv?token=" + ticket, json={"app": "test", "key": "ok", "value": []})
+check("非白名单小程序命名空间被拒", r.status_code == 400, str(r.status_code))
+r = c.post("/api/mini/kv?token=" + ticket, json={"app": "todo", "key": "items", "value": []})
 check("正常大小可写入", r.status_code == 200)
 
 print("\n[4] 上传：路径穿越 / 类型 / 大小")

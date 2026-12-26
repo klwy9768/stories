@@ -24,6 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse, PlainTextResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import MutableHeaders
 from pydantic import BaseModel, Field
 
 import db
@@ -50,7 +51,7 @@ if not ADMIN_PASSWORD:
 
 # 管理令牌：HMAC 签名 + 有效期（修复"口令的确定性哈希、永不过期"两个问题）。
 # 格式 <签发时间戳>.<签名前32位>；签名密钥独立于管理口令（优先 env，否则持久化到数据目录，重启不失效）。
-ADMIN_TOKEN_TTL = 7 * 24 * 3600
+ADMIN_TOKEN_TTL = 12 * 3600
 _ADMIN_SECRET_CACHE = {"v": ""}
 
 
@@ -144,32 +145,82 @@ def _ticket_secret() -> str:
         return _TICKET_SECRET_CACHE["v"]
 
 
-def _ticket_issue():
-    """签发短时效票据，返回 (票据, 过期时间戳)"""
+_TICKET_SCOPE_RE = re.compile(r"^[a-z0-9_-]{1,16}$")
+
+
+def _ticket_issue(scope: str = ""):
+    """签发短时效票据，返回 (票据, 过期时间戳)。scope 可选：普通媒体/小程序为空，balance 专用票据带 scope。"""
     ts = int(time.time())
-    sig = hmac.new(_ticket_secret().encode("utf-8"),
-                   ("ticket:%d" % ts).encode("utf-8"), hashlib.sha256).hexdigest()[:32]
-    return ("%d.%s" % (ts, sig), ts + TICKET_TTL)
+    scope = str(scope or "").strip()
+    if scope and not _TICKET_SCOPE_RE.match(scope):
+        scope = ""
+    msg = ("ticket:%d" % ts) if not scope else ("ticket:%d:%s" % (ts, scope))
+    sig = hmac.new(_ticket_secret().encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    tok = ("%d.%s" % (ts, sig)) if not scope else ("%d.%s.%s" % (ts, scope, sig))
+    return (tok, ts + TICKET_TTL)
 
 
-def _ticket_valid(tok: str) -> bool:
+def _ticket_info(tok: str):
+    """返回 (scope, 是否有效)。旧格式 <ts>.<sig> 为通用票据（scope=''）。"""
     try:
-        ts_s, _, sig = str(tok or "").partition(".")
+        parts = str(tok or "").split(".")
+        if len(parts) == 2:
+            ts_s, sig = parts
+            scope = ""
+        elif len(parts) == 3:
+            ts_s, scope, sig = parts
+            if not _TICKET_SCOPE_RE.match(scope):
+                return "", False
+        else:
+            return "", False
         ts = int(ts_s)
-        if ts <= 0 or ts > time.time() + 60 or (time.time() - ts) > TICKET_TTL:
-            return False
-        want = hmac.new(_ticket_secret().encode("utf-8"),
-                        ("ticket:%d" % ts).encode("utf-8"), hashlib.sha256).hexdigest()[:32]
-        return _safe_eq(sig, want)
+        now = time.time()
+        if ts <= 0 or ts > now + 60 or (now - ts) > TICKET_TTL:
+            return "", False
+        msg = ("ticket:%d" % ts) if not scope else ("ticket:%d:%s" % (ts, scope))
+        want = hmac.new(_ticket_secret().encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+        return scope, _safe_eq(sig, want)
     except Exception:
+        return "", False
+
+
+def _ticket_valid(tok: str, scope: str | None = None) -> bool:
+    got, ok = _ticket_info(tok)
+    if not ok:
         return False
+    return True if scope is None else got == scope
 
 
-_TICKET_PREFIXES = ("/media/", "/uploads/", "/api/mini/")
+# 票据权限：只允许媒体/上传与小程序必要只读/读写接口；余额、事件列表等敏感接口必须 App/管理令牌。
+_TICKET_MINI_PATHS = {
+    ("GET", "/api/mini/kv"), ("POST", "/api/mini/kv"),
+    ("POST", "/api/mini/events"),
+    ("GET", "/api/mini/chars"),
+    ("GET", "/api/mini/weather"),
+}
+
+
+def _ticket_allows(tok: str, path: str, method: str = "GET") -> bool:
+    scope, ok = _ticket_info(tok)
+    if not ok:
+        return False
+    path = str(path or "")
+    method = str(method or "GET").upper()
+    if scope == "balance":
+        return path == "/api/mini/balance" and method == "GET"
+    if scope:
+        return False
+    if path.startswith("/media/") or path.startswith("/uploads/"):
+        return True
+    return (method, path) in _TICKET_MINI_PATHS
 
 
 def _ticket_path_ok(path: str) -> bool:
-    return str(path or "").startswith(_TICKET_PREFIXES)
+    """兼容旧调用：仅判断路径是否属于票据可用面（真正校验仍需 _ticket_allows）。"""
+    path = str(path or "")
+    return (path.startswith("/media/") or path.startswith("/uploads/")
+            or path in ("/api/mini/kv", "/api/mini/events", "/api/mini/chars",
+                        "/api/mini/weather", "/api/mini/balance"))
 
 
 APP_TOKEN = (secrets_cfg.get("STORIES_APP_TOKEN") or "").strip()
@@ -262,28 +313,49 @@ def _safe_eq(a, b) -> bool:
 
 @app.middleware("http")
 async def _token_guard(request: Request, call_next):
-    """App/媒体 Token 鉴权：默认强制启用（未配置时进程已在启动阶段拒绝运行）。
-    - /api/*：App 请求头 X-App-Token；管理端接口另有 X-Admin-Token 校验
-    - /media /uploads：?token=App令牌（App）或 ?token=管理令牌（管理页图片）
-    - /media /uploads /api/mini：也接受 /api/ticket 签发的短时效票据（避免长期令牌进 URL）
-    - OPTIONS 预检直接放行，避免 CORS 失效
-    - 路径一律取 ASGI scope["path"]（路由匹配用的真实路径），不使用受 Host 头影响的 URL 拼接路径
-    - Host 头只允许字母/数字/./-/: /[]，含 # ? / @ 等直接 400（防 CVE-2026-48710 类解析不一致）"""
+    """凭据鉴权（在 FastAPI 参数校验之前执行）：
+    - /admin/api/*：只接受请求头 X-Admin-Token（匿名缺参数也直接 401，不泄露 422 schema）
+    - /api/*：只接受请求头 X-App-Token（App/票据）或 X-Admin-Token；query token 不再适用普通接口
+    - /api/mini/*：额外接受票据（请求头或 query），且仅限必要路径（余额仅接受专用 scope 票据）
+    - /media/ /uploads/：接受 query/请求头里的 App Token 或通用短时效票据（兼容图片 URL）
+    - 不接受管理令牌通过 query 或 X-App-Token 访问普通接口
+    - 路径取 ASGI scope["path"]；Host 头白名单字符，非法直接 400
+    """
     path = request.scope.get("path") or "/"
-    if request.method != "OPTIONS":
+    method = request.method.upper()
+    if method != "OPTIONS":
         host_val = request.headers.get("host", "")
         if host_val and not _HOST_RE.match(host_val):
             return JSONResponse(status_code=400, content={"detail": "bad host"})
-    if APP_TOKEN and request.method != "OPTIONS":
-        if path.startswith("/api/") or path.startswith("/media/") or path.startswith("/uploads/"):
-            supplied = request.headers.get("X-App-Token", "") or request.query_params.get("token", "")
-            admin_h = request.headers.get("X-Admin-Token", "")
-            ok = (_safe_eq(supplied, APP_TOKEN) or _admin_token_valid(supplied)
-                  or _admin_token_valid(admin_h))
-            if not ok and _ticket_path_ok(path) and _ticket_valid(supplied):
-                ok = True  # 短时效 URL 票据（图片/媒体/小程序专用，不适用于其它接口）
-            if not ok:
-                return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+    if method != "OPTIONS" and path.startswith("/admin/api/"):
+        # 管理 API 始终需要管理令牌，且在 FastAPI 参数校验/multipart 解析前拦截
+        if not _admin_token_valid(request.headers.get("X-Admin-Token", "")):
+            return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+        return await call_next(request)
+    if APP_TOKEN and method != "OPTIONS":
+        admin_h = request.headers.get("X-Admin-Token", "")
+        admin_ok = bool(admin_h) and _admin_token_valid(admin_h)
+        app_h = request.headers.get("X-App-Token", "")
+        app_ok = bool(app_h) and _safe_eq(app_h, APP_TOKEN)
+        query_tok = request.query_params.get("token", "")
+
+        if path.startswith("/api/"):
+            if admin_ok or app_ok:
+                return await call_next(request)
+            if path.startswith("/api/mini/"):
+                # 小程序票据：SDK 放请求头；兼容旧链接/旧 SDK 的 query token
+                for cand in (app_h, query_tok):
+                    if cand and _ticket_allows(cand, path, method):
+                        return await call_next(request)
+            return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+
+        if path.startswith("/media/") or path.startswith("/uploads/"):
+            # 媒体 URL 无法带自定义头：接受 query/header 的 App Token 或通用票据；
+            # 管理令牌不再进入 URL（后台改用 /api/ticket 的短时效票据）
+            cand = query_tok or app_h
+            if (cand and _safe_eq(cand, APP_TOKEN)) or (cand and _ticket_allows(cand, path, method)):
+                return await call_next(request)
+            return JSONResponse(status_code=401, content={"detail": "unauthorized"})
     return await call_next(request)
 
 
@@ -299,6 +371,156 @@ async def _log_requests(request: Request, call_next):
     if not path.startswith(("/uploads", "/media")):
         _log(f"[http] {request.method} {path} -> {response.status_code} ({(time.time()-t0):.2f}s)")
     return response
+
+
+# ============ 安全响应头 / 安全静态响应 ============
+
+_CSP_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "media-src 'self' data: blob: https: http:; "
+    "font-src 'self' data:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'self'; "
+    "base-uri 'self'; "
+    "object-src 'none'; "
+    "form-action 'self'"
+)
+_INLINE_STATIC_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico",
+    ".mp4", ".m4v", ".mov", ".webm", ".ts",
+    ".mp3", ".m4a", ".aac", ".wav", ".ogg", ".opus", ".flac", ".amr",
+}
+
+
+class SecurityHeadersMiddleware:
+    """最外层中间件：给所有响应（含 400/401/404/413/422）统一加安全头，并限制静态媒体内联类型。"""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+        path = scope.get("path") or "/"
+
+        async def send_wrapper(message):
+            if message.get("type") == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Content-Type-Options"] = "nosniff"
+                headers["X-Frame-Options"] = "SAMEORIGIN"
+                headers["Referrer-Policy"] = "no-referrer"
+                headers["Content-Security-Policy"] = _CSP_POLICY
+                headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+                if path == "/admin" or path.startswith("/admin/"):
+                    headers["Cache-Control"] = "no-store"
+                if path.startswith("/media/") or path.startswith("/uploads/"):
+                    low = path.lower()
+                    ext = os.path.splitext(low)[1]
+                    if ext not in _INLINE_STATIC_EXTS:
+                        headers["Content-Disposition"] = "attachment"
+                        headers["Content-Type"] = "application/octet-stream"
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
+# ============ 请求体大小预检 ============
+
+_BODY_LIMIT_LOGIN = 16 * 1024
+_BODY_LIMIT_MINI = 512 * 1024
+_BODY_LIMIT_JSON = 2 * 1024 * 1024
+_BODY_LIMIT_MULTIPART = 105 * 1024 * 1024
+
+
+def _request_body_limit(path: str, content_type: str = "") -> int:
+    if path == "/admin/login":
+        return _BODY_LIMIT_LOGIN
+    if path.startswith("/api/mini/"):
+        return _BODY_LIMIT_MINI
+    if "multipart/form-data" in (content_type or "").lower():
+        return _BODY_LIMIT_MULTIPART
+    return _BODY_LIMIT_JSON
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+class BodyLimitMiddleware:
+    """在路由/参数解析/multipart 落盘之前预检 Content-Length，并对 chunked/伪造长度做流式计数。"""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+        method = str(scope.get("method") or "GET").upper()
+        if method in ("GET", "HEAD", "OPTIONS"):
+            return await self.app(scope, receive, send)
+        path = scope.get("path") or "/"
+        hdrs = {bytes(k).lower(): bytes(v) for k, v in (scope.get("headers") or [])}
+        ctype = hdrs.get(b"content-type", b"").decode("latin1", "ignore")
+        limit = _request_body_limit(path, ctype)
+
+        async def send_413():
+            body = b'{"detail":"request body too large"}'
+            await send({"type": "http.response.start", "status": 413,
+                        "headers": [(b"content-type", b"application/json; charset=utf-8"),
+                                    (b"content-length", str(len(body)).encode())]})
+            await send({"type": "http.response.body", "body": body})
+
+        cl_raw = hdrs.get(b"content-length")
+        if cl_raw is not None:
+            try:
+                cl = int(cl_raw.decode("ascii").strip() or "0")
+            except Exception:
+                await send({"type": "http.response.start", "status": 400, "headers": []})
+                await send({"type": "http.response.body", "body": b""})
+                return
+            if cl < 0:
+                await send({"type": "http.response.start", "status": 400, "headers": []})
+                await send({"type": "http.response.body", "body": b""})
+                return
+            if cl > limit:
+                await send_413()
+                return
+
+        total = 0
+        blocked = False
+        response_started = False
+
+        async def send_wrapper(message):
+            nonlocal response_started
+            if blocked:
+                return
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        async def limited_receive():
+            nonlocal total, blocked
+            msg = await receive()
+            if msg.get("type") == "http.request":
+                body = msg.get("body") or b""
+                total += len(body)
+                if total > limit:
+                    if not response_started:
+                        blocked = True
+                        await send_413()
+                    raise _BodyTooLarge()
+            return msg
+
+        try:
+            await self.app(scope, limited_receive, send_wrapper)
+        except _BodyTooLarge:
+            if not blocked and not response_started:
+                await send_413()
+
+
+app.add_middleware(BodyLimitMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 
 
 # ============ 工具 ============
@@ -1352,6 +1574,114 @@ async def _save_upload_stream(f: UploadFile, dst_path: str, limit: int) -> int:
             pass
         return -1
     return total
+
+
+def _sniff_image_ext(head: bytes) -> str:
+    h = bytes(head or b"")
+    if h.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if h.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if h.startswith(b"GIF87a") or h.startswith(b"GIF89a"):
+        return ".gif"
+    if len(h) >= 12 and h[:4] == b"RIFF" and h[8:12] == b"WEBP":
+        return ".webp"
+    if h.startswith(b"BM"):
+        return ".bmp"
+    if len(h) >= 12 and h[4:8] == b"ftyp" and h[8:12] in (b"heic", b"heix", b"hevc", b"hevx", b"mif1"):
+        return ".heic"
+    return ""
+
+
+def _sniff_video_ext(head: bytes) -> str:
+    h = bytes(head or b"")
+    if len(h) >= 12 and h[4:8] == b"ftyp":
+        return ".mov" if h[8:12] == b"qt  " else ".mp4"
+    if h.startswith(b"\x1a\x45\xdf\xa3"):
+        return ".mkv" if b"matroska" in h[:4096].lower() else ".webm"
+    if len(h) >= 12 and h[:4] == b"RIFF" and h[8:12] == b"AVI ":
+        return ".avi"
+    return ""
+
+
+def _sniff_audio_ext(head: bytes) -> str:
+    h = bytes(head or b"")
+    if h.startswith(b"ID3"):
+        return ".mp3"
+    if h.startswith(b"fLaC"):
+        return ".flac"
+    if h.startswith(b"OggS"):
+        return ".ogg"
+    if len(h) >= 12 and h[:4] == b"RIFF" and h[8:12] == b"WAVE":
+        return ".wav"
+    if h.startswith(b"#!AMR"):
+        return ".amr"
+    if len(h) >= 12 and h[4:8] == b"ftyp":
+        return ".m4a"
+    if len(h) >= 2 and h[0] == 0xFF and (h[1] & 0xF6) == 0xF0:
+        return ".aac"
+    if len(h) >= 2 and h[0] == 0xFF and (h[1] & 0xE0) == 0xE0:
+        return ".mp3"
+    return ""
+
+
+async def _save_validated_upload(f: UploadFile, dir_path: str, prefix: str, limit: int,
+                                 kind: str = "image", image_limit: int | None = None):
+    """流式校验并落盘上传文件，返回 (文件名, 字节数, 嗅探扩展名)。
+    - 魔数由真实文件头决定，不信任客户端文件名/Content-Type；
+    - 分块读取写入，超限/异常删除半成品；不把整个文件读进内存。"""
+    if _upload_too_big(f, limit):
+        raise HTTPException(400, "文件太大")
+    head = await f.read(128)
+    if not head:
+        raise HTTPException(400, "空文件")
+    ext = ""
+    if kind == "image":
+        ext = _sniff_image_ext(head)
+    elif kind == "video":
+        ext = _sniff_video_ext(head)
+    elif kind == "audio":
+        ext = _sniff_audio_ext(head)
+    elif kind == "media":
+        ext = _sniff_image_ext(head)
+        if ext:
+            if image_limit:
+                limit = image_limit
+        else:
+            ext = _sniff_video_ext(head)
+    if not ext:
+        raise HTTPException(400, "文件内容与类型不符")
+    if len(head) > limit:
+        raise HTTPException(400, "文件太大")
+    os.makedirs(dir_path, exist_ok=True)
+    fname = prefix + ext
+    path = os.path.join(dir_path, fname)
+    total = len(head)
+    try:
+        with open(path, "wb") as out:
+            out.write(head)
+            while True:
+                chunk = await f.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    out.close()
+                    try:
+                        os.remove(path)
+                    except Exception:
+                        pass
+                    raise HTTPException(400, "文件太大")
+                out.write(chunk)
+    except HTTPException:
+        raise
+    except Exception:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+        raise HTTPException(400, "保存文件失败")
+    return fname, total, ext
 
 
 def _wake_cfg():
@@ -2651,7 +2981,7 @@ class IdIn(BaseModel):
 
 
 class LoginIn(BaseModel):
-    password: str
+    password: str = Field(..., min_length=1, max_length=1024)
 
 
 class AppLogIn(BaseModel):
@@ -2690,11 +3020,14 @@ def root():
 
 
 @app.get("/api/ticket")
-def api_ticket():
+def api_ticket(scope: str = ""):
     """签发短时效 URL 票据（图片/媒体/小程序等无法携带请求头的场景专用）。
-    有效期内可访问 /media/、/uploads/、/api/mini/；到期后 App 会自动换新。"""
-    tok, exp = _ticket_issue()
-    return {"ticket": tok, "exp": exp, "ttl": TICKET_TTL}
+    有效期 12h；scope=balance 为余额小程序专用，普通票据不能访问余额接口。"""
+    scope = (scope or "").strip()
+    if scope and not _TICKET_SCOPE_RE.match(scope):
+        raise HTTPException(400, "bad scope")
+    tok, exp = _ticket_issue(scope)
+    return {"ticket": tok, "exp": exp, "ttl": TICKET_TTL, "scope": scope}
 
 
 # ============ App 端：回忆（查看/整理她的记忆）============
@@ -2871,20 +3204,13 @@ async def upload_avatar(character_id: int = Form(...), file: UploadFile = File(.
     c = db.get_character(character_id)
     if not c:
         raise HTTPException(404, "not found")
-    if _upload_too_big(file, 10 * 1024 * 1024):
-        raise HTTPException(400, "图片太大（>10MB）")
-    data = await file.read()
-    if len(data) > 10 * 1024 * 1024:
-        raise HTTPException(400, "图片太大（>10MB）")
-    ext = os.path.splitext(os.path.basename(file.filename or ""))[1].lower() or ".png"
-    if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
-        ext = ".png"
-    fname = f"char_{character_id}_{int(time.time())}_{os.urandom(2).hex()}{ext}"
+    fname, _size, _ext = await _save_validated_upload(
+        file, os.path.join(UPLOAD_DIR, "avatars"),
+        f"char_{character_id}_{int(time.time())}_{os.urandom(2).hex()}",
+        10 * 1024 * 1024, "image")
     fpath = _avatar_path(fname)
     if not fpath:
         raise HTTPException(400, "文件名不合法")
-    with open(fpath, "wb") as f:
-        f.write(data)
     old = os.path.basename(str(c.get("avatar") or ""))
     if old and old != fname:
         op = _avatar_path(old)
@@ -3054,15 +3380,10 @@ async def chat_send_image(character_id: int = Form(...), file: UploadFile = File
     c = db.get_character(character_id)
     if not c:
         raise HTTPException(404, "not found")
-    if _upload_too_big(file, 10 * 1024 * 1024):
-        raise HTTPException(400, "图片太大（>10MB）")
-    data = await file.read()
-    if len(data) > 10 * 1024 * 1024:
-        raise HTTPException(400, "图片太大（>10MB）")
-    ext = os.path.splitext(file.filename or "")[1].lower() or ".jpg"
-    if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
-        ext = ".jpg"
-    url = media.save_user_image(data, ext)
+    fname, _size, _ext = await _save_validated_upload(
+        file, media.USER_DIR, f"user_{int(time.time())}_{os.urandom(3).hex()}",
+        10 * 1024 * 1024, "image")
+    url = f"/media/user/{fname}"
     msg_id = db.add_message(character_id, "user", "image", caption or "", url)
     # 原子取走未发出的分段并清空其余延迟任务（原 pop+clear 两步存在并发窗口）
     _left, _dropped_voice = db.take_script_pending_and_clear(character_id)
@@ -3082,16 +3403,10 @@ async def chat_send_video(character_id: int = Form(...), file: UploadFile = File
     c = db.get_character(character_id)
     if not c:
         raise HTTPException(404, "not found")
-    if _upload_too_big(file, 50 * 1024 * 1024):
-        raise HTTPException(400, "视频太大（>50MB）")
-    ext = os.path.splitext(file.filename or "")[1].lower() or ".mp4"
-    if ext not in (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"):
-        ext = ".mp4"
-    fname = f"user_{int(time.time())}_{os.urandom(3).hex()}{ext}"
-    vdir = os.path.join(DATA_DIR, "media", "video")
-    os.makedirs(vdir, exist_ok=True)
-    if not await run_in_threadpool(_stream_upload_to, file, os.path.join(vdir, fname), 50 * 1024 * 1024):
-        raise HTTPException(400, "视频太大（>50MB）")
+    fname, _size, _ext = await _save_validated_upload(
+        file, os.path.join(DATA_DIR, "media", "video"),
+        f"user_{int(time.time())}_{os.urandom(3).hex()}",
+        50 * 1024 * 1024, "video")
     url = f"/media/video/{fname}"
     msg_id = db.add_message(character_id, "user", "video", caption or "", url)
     # 原子取走未发出的分段并清空其余延迟任务（原 pop+clear 两步存在并发窗口）
@@ -3529,18 +3844,15 @@ async def moments_post(content: str = Form(""), visible_to: str = Form(""), hidd
     mdir = os.path.join(DATA_DIR, "media", "moments")
     os.makedirs(mdir, exist_ok=True)
     for f in (files or [])[:9]:
-        ext = os.path.splitext(f.filename or "")[1].lower() or ".jpg"
-        is_video = ext in (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v")
-        if not is_video and ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
-            ext = ".jpg"
-        limit = 50 * 1024 * 1024 if is_video else 10 * 1024 * 1024
-        if _upload_too_big(f, limit):
+        if _upload_too_big(f, 50 * 1024 * 1024):
             continue
-        name = f"m_{int(time.time())}_{os.urandom(3).hex()}{ext}"
-        path = os.path.join(mdir, name)
-        if await _save_upload_stream(f, path, limit) <= 0:
+        try:
+            fname, _size, _ext = await _save_validated_upload(
+                f, mdir, f"m_{int(time.time())}_{os.urandom(3).hex()}",
+                50 * 1024 * 1024, "media", image_limit=10 * 1024 * 1024)
+        except HTTPException:
             continue
-        images.append("/media/moments/" + name)
+        images.append("/media/moments/" + fname)
     if not content and not images:
         return {"ok": False, "error": "内容为空"}
     mid = db.add_moment("user", 0, content, images, source="user", visible_to=vis, hidden_from=hid)
@@ -3775,7 +4087,12 @@ def admin_login(data: LoginIn, request: Request):
     ip = (request.client.host if request.client else "?") or "?"
     now = time.time()
     with _login_lock:
-        # 容量上限：最多 500 条，淘汰最旧（防伪造来源/扫描把内存打爆）
+        # 先验口令：即使全局锁已触发，真正管理员仍可登录并清理锁（避免匿名 DoS 阻断管理员）
+        if _safe_eq(data.password, ADMIN_PASSWORD):
+            _login_fails.pop(ip, None)
+            _login_fails.pop(_LOGIN_GLOBAL_KEY, None)
+            return {"ok": True, "token": _admin_token_issue()}
+        # 错误口令：容量上限（最多 500 条，淘汰最旧，防扫描把内存打爆）
         while len(_login_fails) >= _LOGIN_MAX_ENTRIES:
             _login_fails.popitem(last=False)
         # 双维度检查：全局锁优先 + 单来源锁
@@ -3784,10 +4101,6 @@ def admin_login(data: LoginIn, request: Request):
             if r and now < r["until"]:
                 left = int(r["until"] - now) + 1
                 return {"ok": False, "error": f"尝试过于频繁，请 {left} 秒后再试"}
-        if _safe_eq(data.password, ADMIN_PASSWORD):
-            _login_fails.pop(ip, None)
-            _login_fails.pop(_LOGIN_GLOBAL_KEY, None)
-            return {"ok": True, "token": _admin_token_issue()}
         # 失败：单来源与全局计数同时累加（伪造 XFF 改 IP 也逃不过全局阈值）
         locked = False
         for key, limit in ((ip, _LOGIN_IP_LIMIT), (_LOGIN_GLOBAL_KEY, _LOGIN_GLOBAL_LIMIT)):
@@ -3862,17 +4175,10 @@ async def admin_sticker_upload(
     file: UploadFile = File(...),
 ):
     _require_admin(request)
-    if _upload_too_big(file, 5 * 1024 * 1024):
-        raise HTTPException(400, "图片太大")
-    data = await file.read()
-    if len(data) > 5 * 1024 * 1024:
-        raise HTTPException(400, "图片太大")
-    ext = os.path.splitext(file.filename or "")[1].lower() or ".png"
-    if ext not in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
-        ext = ".png"
-    fname = f"st_{int(time.time())}_{os.urandom(3).hex()}{ext}"
-    with open(os.path.join(UPLOAD_DIR, "stickers", fname), "wb") as f:
-        f.write(data)
+    fname, _size, _ext = await _save_validated_upload(
+        file, os.path.join(UPLOAD_DIR, "stickers"),
+        f"st_{int(time.time())}_{os.urandom(3).hex()}",
+        5 * 1024 * 1024, "image")
     sid = db.add_sticker(fname, label or os.path.splitext(file.filename or "")[0], tags)
     return {"ok": True, "id": sid, "url": f"/uploads/stickers/{fname}"}
 
@@ -3894,17 +4200,10 @@ def admin_sticker_delete(request: Request, data: IdIn):
 @app.post("/admin/api/backgrounds")
 async def admin_background_upload(request: Request, name: str = Form(""), file: UploadFile = File(...)):
     _require_admin(request)
-    if _upload_too_big(file, 10 * 1024 * 1024):
-        raise HTTPException(400, "图片太大")
-    data = await file.read()
-    if len(data) > 10 * 1024 * 1024:
-        raise HTTPException(400, "图片太大")
-    ext = os.path.splitext(file.filename or "")[1].lower() or ".jpg"
-    if ext not in (".png", ".jpg", ".jpeg", ".webp"):
-        ext = ".jpg"
-    fname = f"bg_{int(time.time())}_{os.urandom(3).hex()}{ext}"
-    with open(os.path.join(UPLOAD_DIR, "backgrounds", fname), "wb") as f:
-        f.write(data)
+    fname, _size, _ext = await _save_validated_upload(
+        file, os.path.join(UPLOAD_DIR, "backgrounds"),
+        f"bg_{int(time.time())}_{os.urandom(3).hex()}",
+        10 * 1024 * 1024, "image")
     bid = db.add_background(fname, name)
     return {"ok": True, "id": bid, "url": f"/uploads/backgrounds/{fname}"}
 
@@ -4025,9 +4324,10 @@ def admin_export(request: Request, character_id: int, format: str = "json"):
     return PlainTextResponse(_json.dumps(data, ensure_ascii=False, indent=1), media_type="application/json; charset=utf-8")
 
 
-_SECRET_SETTING_KEYS = ("volc_ak", "volc_sk", "aliyun_ak", "aliyun_sk")
+_SECRET_SETTING_KEYS = ("volc_ak", "volc_sk", "aliyun_ak", "aliyun_sk", "search_api_key")
 _SECRET_ENV_OF = {"volc_ak": "VOLC_AK", "volc_sk": "VOLC_SK",
-                  "aliyun_ak": "ALIYUN_AK", "aliyun_sk": "ALIYUN_SK"}
+                  "aliyun_ak": "ALIYUN_AK", "aliyun_sk": "ALIYUN_SK",
+                  "search_api_key": "ANYSEARCH_API_KEY"}
 
 
 def _mask_secret_settings(raw: dict, out: dict) -> dict:
@@ -4073,7 +4373,7 @@ def admin_settings_get(request: Request):
             "reminder_judge_prompt": DEFAULT_REMINDER_JUDGE_PROMPT,
             "reminder_prompt": DEFAULT_REMINDER_PROMPT,
             "search_enabled": 1,
-            "search_api_key": ai.DEFAULT_SEARCH_API_KEY,
+            "search_api_key": "",
             "search_max_results": 5,
             "volc_ak": "",
             "volc_sk": "",
@@ -5540,6 +5840,33 @@ def miniapps_list():
     return {"apps": apps}
 
 
+_MINI_APP_RE = re.compile(r"^[a-z][a-z0-9_-]{0,23}$")
+_MINI_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+# 小程序 KV 命名空间白名单：只允许各小程序实际使用的 app/key 组合
+_MINI_KV_ALLOWED = {
+    "todo": {"items"},
+    "ledger": {"items"},
+    "anniversary": {"items", "lastNotify"},
+    "weather": {"cities"},
+    "radio": {"custom", "lastListen"},
+}
+_MINI_KV_SHAPES = {
+    ("todo", "items"): list,
+    ("ledger", "items"): list,
+    ("anniversary", "items"): list,
+    ("anniversary", "lastNotify"): dict,
+    ("weather", "cities"): dict,
+    ("radio", "custom"): list,
+    ("radio", "lastListen"): dict,
+}
+_MINI_EVENT_APPS = set(_MINI_KV_ALLOWED.keys())
+
+
+def _mini_kv_ns_ok(app: str, key: str) -> bool:
+    return bool(_MINI_APP_RE.match(app or "") and _MINI_KEY_RE.match(key or "")
+                and key in _MINI_KV_ALLOWED.get(app, set()))
+
+
 class MiniKvIn(BaseModel):
     app: str = Field("", max_length=32)
     key: str = Field("", max_length=64)
@@ -5558,6 +5885,8 @@ def mini_chars():
 
 @app.get("/api/mini/kv")
 def mini_kv_read(app: str = "", key: str = ""):
+    if not _mini_kv_ns_ok(app, key):
+        raise HTTPException(400, "invalid mini kv namespace")
     raw = db.mini_kv_get(app, key)
     val = None
     if raw:
@@ -5570,8 +5899,13 @@ def mini_kv_read(app: str = "", key: str = ""):
 
 @app.post("/api/mini/kv")
 def mini_kv_write(data: MiniKvIn):
-    if not (data.app or "").strip() or not (data.key or "").strip():
-        raise HTTPException(400, "app/key required")
+    app = (data.app or "")
+    key = (data.key or "")
+    if not _mini_kv_ns_ok(app, key):
+        raise HTTPException(400, "invalid mini kv namespace")
+    shape = _MINI_KV_SHAPES.get((app, key))
+    if shape is not None and not isinstance(data.value, shape):
+        raise HTTPException(400, "invalid mini kv value")
     try:
         raw = _json.dumps(data.value, ensure_ascii=False)
     except Exception:
@@ -5579,9 +5913,11 @@ def mini_kv_write(data: MiniKvIn):
     if len(raw) > 200000:
         raise HTTPException(400, "value too large")
     try:
-        db.mini_kv_set(data.app, data.key, raw)
+        db.mini_kv_set(app, key, raw)
     except ValueError as e:
-        raise HTTPException(400, str(e))
+        if "quota" in str(e):
+            raise HTTPException(429, "mini kv quota exceeded") from None
+        raise HTTPException(400, str(e)) from None
     return {"ok": True}
 
 
@@ -5593,14 +5929,21 @@ class MiniEventIn(BaseModel):
 
 @app.get("/api/mini/events")
 def mini_events_read(limit: int = 20, days: int = 7):
-    rows = db.mini_events_recent(limit, days)
+    # 票据不可读取事件列表（ticket_guard 已拦截）；仅 App / 管理令牌可读
+    rows = db.mini_events_recent(max(1, min(int(limit), 50)), days)
     return {"events": [{"id": r["id"], "app": r["app"], "content": r["content"],
                         "cid": int(r.get("cid") or 0), "ts": r["created_at"]} for r in rows]}
 
 
 @app.post("/api/mini/events")
 def mini_events_write(data: MiniEventIn):
-    eid = db.mini_event_add(data.app, data.content, data.cid)
+    app = (data.app or "")
+    if not _MINI_APP_RE.match(app) or app not in _MINI_EVENT_APPS:
+        raise HTTPException(400, "invalid mini event app")
+    content = (data.content or "").strip()
+    if not content:
+        raise HTTPException(400, "content required")
+    eid = db.mini_event_add(app, content[:200], data.cid)
     return {"ok": True, "id": eid}
 
 
@@ -5655,7 +5998,7 @@ def _stream_upload_to(f, path: str, max_bytes: int) -> int:
     return total
 
 
-FAV_MAX_BYTES = 200 * 1024 * 1024  # 单文件上限 200MB
+FAV_MAX_BYTES = 100 * 1024 * 1024  # 单文件上限 100MB（与 nginx client_max_body_size 105m 对齐）
 # 收藏允许的扩展名白名单（不收 .svg/.html/.js 等可被浏览器执行的类型，防存储型 XSS）
 _FAV_SAFE_EXTS = {
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic", ".heif",
@@ -5708,13 +6051,28 @@ async def favorites_upload(files: list[UploadFile] = File(default=[])):
         if _upload_too_big(f, FAV_MAX_BYTES):
             continue
         name = (f.filename or "未命名").strip()[:120] or "未命名"
-        fname = f"f_{int(time.time())}_{os.urandom(4).hex()}{ext}"
-        size = await run_in_threadpool(_stream_upload_to, f, os.path.join(fdir, fname), FAV_MAX_BYTES)
+        kind = _fav_kind(ext)
+        generated = f"f_{int(time.time())}_{os.urandom(4).hex()}"
+        try:
+            if kind == "image":
+                fname, size, _ext = await _save_validated_upload(
+                    f, fdir, generated, FAV_MAX_BYTES, "image")
+            elif kind == "video":
+                fname, size, _ext = await _save_validated_upload(
+                    f, fdir, generated, FAV_MAX_BYTES, "video")
+            elif kind == "audio":
+                fname, size, _ext = await _save_validated_upload(
+                    f, fdir, generated, FAV_MAX_BYTES, "audio")
+            else:
+                fname = generated + ext
+                size = await run_in_threadpool(_stream_upload_to, f, os.path.join(fdir, fname), FAV_MAX_BYTES)
+        except HTTPException:
+            continue
         if not size:
             continue
         url = f"/media/favorites/{fname}"
-        fid = db.add_favorite(name, _fav_kind(ext), ext, size, url)
-        out.append({"id": fid, "name": name, "kind": _fav_kind(ext), "size": size, "url": url})
+        fid = db.add_favorite(name, kind, ext, size, url)
+        out.append({"id": fid, "name": name, "kind": kind, "size": size, "url": url})
     return {"ok": True, "items": out, "count": len(out)}
 
 
@@ -5780,8 +6138,12 @@ async def music_upload(files: list[UploadFile] = File(default=[])):
             continue
         orig = os.path.basename((f.filename or "未命名").strip())[:120] or "未命名"
         title = os.path.splitext(orig)[0][:80] or "未命名"
-        fname = f"m_{int(time.time())}_{os.urandom(4).hex()}{ext}"
-        size = await run_in_threadpool(_stream_upload_to, f, os.path.join(mdir, fname), MUSIC_MAX_BYTES)
+        try:
+            fname, size, _ext = await _save_validated_upload(
+                f, mdir, f"m_{int(time.time())}_{os.urandom(4).hex()}",
+                MUSIC_MAX_BYTES, "audio")
+        except HTTPException:
+            continue
         if not size:
             continue
         url = f"/media/music/{fname}"
@@ -6005,15 +6367,10 @@ async def group_send_image(gid: int = Form(...), file: UploadFile = File(...), c
     g = db.get_group(gid)
     if not g:
         raise HTTPException(404, "not found")
-    if _upload_too_big(file, 10 * 1024 * 1024):
-        raise HTTPException(400, "图片太大（>10MB）")
-    data = await file.read()
-    if len(data) > 10 * 1024 * 1024:
-        raise HTTPException(400, "图片太大（>10MB）")
-    ext = os.path.splitext(file.filename or "")[1].lower() or ".jpg"
-    if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
-        ext = ".jpg"
-    url = media.save_user_image(data, ext)
+    fname, _size, _ext = await _save_validated_upload(
+        file, media.USER_DIR, f"grp_{int(time.time())}_{os.urandom(3).hex()}",
+        10 * 1024 * 1024, "image")
+    url = f"/media/user/{fname}"
     desc = ""
     try:
         p = media.media_fs_path(url)
@@ -6032,16 +6389,10 @@ async def group_send_video(gid: int = Form(...), file: UploadFile = File(...), c
     g = db.get_group(gid)
     if not g:
         raise HTTPException(404, "not found")
-    if _upload_too_big(file, 50 * 1024 * 1024):
-        raise HTTPException(400, "视频太大（>50MB）")
-    ext = os.path.splitext(file.filename or "")[1].lower() or ".mp4"
-    if ext not in (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"):
-        ext = ".mp4"
-    fname = f"g_{int(time.time())}_{os.urandom(3).hex()}{ext}"
-    vdir = os.path.join(DATA_DIR, "media", "video")
-    os.makedirs(vdir, exist_ok=True)
-    if not await run_in_threadpool(_stream_upload_to, file, os.path.join(vdir, fname), 50 * 1024 * 1024):
-        raise HTTPException(400, "视频太大（>50MB）")
+    fname, _size, _ext = await _save_validated_upload(
+        file, os.path.join(DATA_DIR, "media", "video"),
+        f"g_{int(time.time())}_{os.urandom(3).hex()}",
+        50 * 1024 * 1024, "video")
     url = f"/media/video/{fname}"
     msg_id = db.add_group_message(gid, "user", 0, "video", (caption or "").strip(), url)
     _log(f"[group] 用户 -> #{gid}: [视频] {caption[:20]}")

@@ -69,12 +69,17 @@ function renderWeather() {
 
 function buildCharCards() {
   document.getElementById('herCards').innerHTML = chars.map(function (c) {
+    var cid = Number(c.id) || 0;
     return '<div class="card"><h3>' + MINI.esc(c.name) + ' 的城市</h3>' +
-      '<div class="row"><input id="c_' + c.id + '" value="' + MINI.esc(cityOf(c.id)) + '" placeholder="如：上海">' +
-      '<button onclick="saveCity(' + c.id + ')">保存</button></div>' +
-      '<div id="w_' + c.id + '" style="margin-top:10px"></div></div>';
+      '<div class="row"><input id="c_' + cid + '" value="' + MINI.esc(cityOf(cid)) + '" placeholder="如：上海">' +
+      '<button data-cid="' + cid + '" class="save-city">保存</button></div>' +
+      '<div id="w_' + cid + '" style="margin-top:10px"></div></div>';
   }).join('') || '<div class="card"><div class="empt">还没有角色</div></div>';
 }
+document.getElementById('herCards').addEventListener('click', function (e) {
+  var btn = e.target && e.target.closest ? e.target.closest('button.save-city') : null;
+  if (btn) saveCity(Number(btn.dataset.cid) || 0);
+});
 
 function saveMe() {
   cities.me = document.getElementById('me').value.trim();

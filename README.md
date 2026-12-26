@@ -25,8 +25,7 @@ Moments, mini apps, emoji panel, WeChat green, and more. See
 
 **Runs on a single 1-core / 1.5 GB server with 5 GB of disk** — no GPU, Redis, message queue, or vector database. The database is one SQLite file.
 
-**Preview build**: an Android pre-release with bundled sample data and no backend connection, intended solely for UI and interaction preview.
-Download: [Stories-demo-20261102.apk](https://github.com/klwy9768/stories/releases/download/demo-20261102/Stories-demo-20261102.apk)
+**Preview build**: an Android pre-release is not distributed in this repository; build from source with the steps below (the client ships no bundled token).
 
 ---
 
@@ -196,7 +195,7 @@ app/                     Flutter client
 ├── lib/
 │   ├── main.dart        Entry point and home
 │   ├── api.dart         HTTP wrapper, URL tickets
-│   ├── secrets.dart     Access token (empty in this repo; fill it in)
+│   ├── secrets.dart     Access token (injected via --dart-define, empty by default)
 │   ├── local_db.dart    Local cache
 │   ├── pages/           Chat, groups, Moments, memory, settings…
 │   ├── miniapps/        Mini-app WebView container
@@ -421,17 +420,31 @@ nginx example (replace `example.com`):
 server {
     listen 443 ssl http2;
     server_name example.com;
+    server_tokens off;
 
     ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
 
-    client_max_body_size 100m;
+    client_max_body_size 105m;
+    client_body_timeout 30s;
 
     location / {
         proxy_pass http://127.0.0.1:8001;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        # 必须用真实对端覆盖客户端传入的 XFF，禁止 $proxy_add_x_forwarded_for 拼接伪造值
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 300s;   # long polling needs a longer read timeout
+    }
+
+    location ^~ /api/mini/ {
+        client_max_body_size 512k;
+        proxy_pass http://127.0.0.1:8001;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
     }
 
     # extra Basic auth layer for the admin console
@@ -439,6 +452,22 @@ server {
         auth_basic "admin";
         auth_basic_user_file /etc/nginx/.htpasswd;
         proxy_pass http://127.0.0.1:8001;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location = /admin/login {
+        auth_basic "admin";
+        auth_basic_user_file /etc/nginx/.htpasswd;
+        client_max_body_size 16k;
+        client_body_timeout 15s;
+        proxy_pass http://127.0.0.1:8001;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
     }
 }
 ```
@@ -456,14 +485,14 @@ sudo certbot --nginx -d example.com
 
 ```bash
 cd app
-# 1) set your server address in lib/api.dart, lib/log.dart, lib/notif.dart
-# 2) set the access token in lib/secrets.dart
-# 3) configure signing: cp android/key.properties.example android/key.properties
+# Token/API base come from --dart-define; no secret is stored in tracked files.
 flutter pub get
-flutter build apk --release
+flutter build apk --release \
+  --dart-define=API_BASE=https://example.com \
+  --dart-define=STORIES_APP_TOKEN=<your-app-token>
 ```
 
-Output: `build/app/outputs/flutter-apk/app-release.apk`
+Output: `build/app/outputs/flutter-apk/app-release.apk`. The token inside an APK can be extracted — only install it on trusted devices and never share APKs carrying a token.
 
 Drop the APK into the server's `uploads/` directory and it is served at `/uploads/Stories.apk` for in-app updates.
 

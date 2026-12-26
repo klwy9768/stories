@@ -585,7 +585,7 @@ main.db.update_chat(cid, moments_auto=0)
 print("\n[21] 用户发视频（video_understand 入口）")
 _r21 = c.post("/api/chat/send_video",
               data={"character_id": str(cid)},
-              files={"file": ("test.mp4", b"\x00" * 2048, "video/mp4")}).json()
+              files={"file": ("test.mp4", b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 2048, "video/mp4")}).json()
 check("视频消息入库", _r21.get("ok") is True and str(_r21.get("url", "")).startswith("/media/video/"), str(_r21)[:80])
 _ms21 = main.db.get_recent_messages(cid, 4)
 check("最后一条为用户视频", any(m["kind"] == "video" and m["role"] == "user" for m in _ms21), str(_ms21)[-1])

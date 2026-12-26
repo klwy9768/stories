@@ -13,6 +13,7 @@ import urllib.error
 
 import logger as logmod
 import db
+import netguard
 import secrets_cfg
 
 DATA_DIR = os.environ.get("STORIES_DATA_DIR", os.path.join(os.path.dirname(__file__), "data"))
@@ -316,8 +317,10 @@ def generate_photo(prompt: str) -> dict:
     img_url = data[0]["url"]
     try:
         req2 = urllib.request.Request(img_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req2, timeout=90) as r:
-            img = r.read()
+        with netguard.open_safe(req2, 90) as r:
+            img = r.read(20 * 1024 * 1024 + 1)
+        if len(img) > 20 * 1024 * 1024:
+            return {"error": "图片过大（>20MB）"}
     except Exception as e:
         _log(f"[media] 照片下载失败: {e}")
         return {"error": f"下载失败: {e}"}
@@ -451,22 +454,31 @@ def _generate_video_inner(prompt: str, duration: int = 6) -> dict:
     dl = (((fr or {}).get("file") or {}).get("download_url")) or ""
     if not dl:
         return {"error": "无下载链接"}
+    fname = f"video_{int(_time.time())}_{os.urandom(3).hex()}.mp4"
+    path = os.path.join(VIDEO_DIR, fname)
+    cap = 200 * 1024 * 1024
+    total = 0
     try:
         req = urllib.request.Request(dl, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=180) as r:
-            vdata = r.read()
+        with netguard.open_safe(req, 180) as r:
+            with open(path, "wb") as f:
+                while True:
+                    chunk = r.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > cap:
+                        raise ValueError("video too large (>200MB)")
+                    f.write(chunk)
     except Exception as e:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
         _log(f"[media] 视频下载失败: {e}", level="WARNING")
         return {"error": f"下载失败: {e}"}
-    fname = f"video_{int(_time.time())}_{os.urandom(3).hex()}.mp4"
-    try:
-        with open(os.path.join(VIDEO_DIR, fname), "wb") as f:
-            f.write(vdata)
-    except Exception as e:
-        _log(f"[media] 视频落盘失败: {e}", level="WARNING")
-        return {"error": f"保存失败: {e}"}
     _video_quota_inc()  # 真正出片（下载并落盘成功）才计入每日额度
-    _log(f"[media] MiniMax 视频完成 ({( _time.time()-t0):.1f}s, {len(vdata)} bytes)")
+    _log(f"[media] MiniMax 视频完成 ({( _time.time()-t0):.1f}s, {total} bytes)")
     return {"url": f"/media/videos/{fname}", "duration": duration}
 
 

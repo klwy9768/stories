@@ -21,6 +21,7 @@
 function esc(s) { return MINI.esc(s); }
 
 function card(p) {
+  var cu = /^https:\/\//i.test(String(p.console || '')) ? esc(p.console) : '#';
   var head = '<h3>' + esc(p.name) + '</h3>';
   var ft = p.fetched_at
     ? '<div class="muted" style="margin-top:4px;font-size:12px">数据获取于 ' +
@@ -35,13 +36,13 @@ function card(p) {
       '<div class="grow"></div><span class="pill">' + (low ? '建议充值' : '正常') + '</span></div>' +
       (p.detail ? '<div class="muted" style="margin-top:6px">' + esc(p.detail) + '</div>' : '') +
       (p.available === false ? '<div class="err">账户当前不可用，请检查欠费</div>' : '') +
-      '<div class="row" style="margin-top:10px"><a href="' + p.console + '">' +
+      '<div class="row" style="margin-top:10px"><a href="' + cu + '" target="_blank" rel="noopener noreferrer">' +
       '<button class="ghost mini">去充值</button></a></div>' + ft + '</div>';
   }
   return '<div class="card">' + head +
     '<div class="muted">' + esc(p.error || '暂无数据') + '</div>' +
     (p.hint ? '<div class="muted" style="margin-top:4px;color:#576B95">' + esc(p.hint) + '</div>' : '') +
-    '<div class="row" style="margin-top:10px"><a href="' + p.console + '">' +
+    '<div class="row" style="margin-top:10px"><a href="' + cu + '" target="_blank" rel="noopener noreferrer">' +
     '<button class="ghost mini">打开控制台</button></a></div>' + ft + '</div>';
 }
 

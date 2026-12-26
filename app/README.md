@@ -8,11 +8,12 @@ features, and deployment.
 ```bash
 flutter pub get
 
-# 1) server address: lib/api.dart, lib/log.dart, lib/notif.dart
-# 2) access token: lib/secrets.dart
-# 3) signing: cp android/key.properties.example android/key.properties
+# 1) signing: cp android/key.properties.example android/key.properties
+# 2) API base / access token are injected at build time (never commit secrets)
 
-flutter build apk --release
+flutter build apk --release \
+  --dart-define=API_BASE=https://example.com \
+  --dart-define=STORIES_APP_TOKEN=<your-app-token>
 ```
 
 Output: `build/app/outputs/flutter-apk/app-release.apk`

@@ -25,4 +25,6 @@ admin_token_secret
 ticket_secret
 *_secret
 *.log
+*.bak
+*.bak-*
 Stories.apk

@@ -45,20 +45,22 @@ function render() {
   var ym = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0');
   var out = 0, inc = 0;
   items.forEach(function (it) {
-    var d = new Date(it.ts * 1000);
+    if (!it || typeof it !== 'object') return;
+    var d = new Date((Number(it.ts) || 0) * 1000);
     var key = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
     if (key !== ym) return;
     if (it.type === 'in') inc += Number(it.amount) || 0; else out += Number(it.amount) || 0;
   });
   document.getElementById('sum').innerHTML =
     '支出 <b>' + fmt(out) + '</b> ｜ 收入 <b>' + fmt(inc) + '</b> ｜ 结余 <b>' + fmt(inc - out) + '</b>';
-  var rows = items.slice(-30).reverse().map(function (it) {
-    var d = new Date(it.ts * 1000);
+  var rows = items.map(function (it, idx) { return { it: it, idx: idx }; }).slice(-30).reverse().map(function (o) {
+    var it = (o.it && typeof o.it === 'object') ? o.it : {};
+    var d = new Date((Number(it.ts) || 0) * 1000);
     var t = d.getMonth() + 1 + '月' + d.getDate() + '日';
     var sign = it.type === 'in' ? '+' : '-';
     return '<li><div class="grow">' + MINI.esc(it.cat) + (it.note ? ' · ' + MINI.esc(it.note) : '') +
       '<div class="sub">' + t + '</div></div><div>' + sign + fmt(Number(it.amount) || 0) + '</div>' +
-      '<button class="ghost mini" onclick="del(' + it.id + ')">删</button></li>';
+      '<button class="ghost mini" data-act="del" data-idx="' + o.idx + '">删</button></li>';
   });
   document.getElementById('list').innerHTML = rows.length ? rows.join('') :
     '<li class="empt">还没有记录，记第一笔吧</li>';
@@ -86,10 +88,14 @@ function add() {
   render();
 }
 
-function del(id) {
-  items = items.filter(function (x) { return x.id !== id; });
+function del(idx) {
+  items.splice(idx, 1);
   save().then(render);
 }
+document.getElementById('list').addEventListener('click', function (e) {
+  var btn = e.target && e.target.closest ? e.target.closest('button[data-act="del"]') : null;
+  if (btn) del(Number(btn.dataset.idx));
+});
 
 MINI.kvGet('ledger', 'items').then(function (r) {
   items = Array.isArray(r.value) ? r.value : [];

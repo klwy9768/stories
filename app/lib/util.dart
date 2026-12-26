@@ -16,11 +16,11 @@ const kWeChatTheme = Color(0xFF07C160);
 
 /// 相对路径补全为完整 URL（/uploads/... → https://host/uploads/...?token=...）
 /// 优先使用短时效票据（urlTicket），拿不到时退回长期令牌。
-String fullUrl(String? u) {
+String fullUrl(String? u, {String? token}) {
   if (u == null || u.isEmpty) return '';
   if (u.startsWith('http')) return u;
   final sep = u.contains('?') ? '&' : '?';
-  final tok = urlTicket.isNotEmpty ? urlTicket : appToken;
+  final tok = token ?? (urlTicket.isNotEmpty ? urlTicket : appToken);
   return '$apiBase$u${sep}token=$tok';
 }
 

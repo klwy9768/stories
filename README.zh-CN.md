@@ -22,8 +22,7 @@
 
 **一台 1 核 1.5 GB、5 GB 磁盘的服务器就能跑**：不需要 GPU、Redis、消息队列或向量数据库，数据库就是一个 SQLite 文件。
 
-**界面预览**：提供一个 Android 预览版本（pre-release），内置示例数据，不连接任何后端服务，仅用于界面与交互预览。
-下载：[Stories-demo-20261102.apk](https://github.com/klwy9768/stories/releases/download/demo-20261102/Stories-demo-20261102.apk)
+**界面预览**：仓库不再附带预编译安装包（避免分发带令牌的 APK），请按下方步骤从源码构建；客户端源码不含任何令牌。
 
 ---
 
@@ -186,7 +185,7 @@ app/                     Flutter 客户端
 ├── lib/
 │   ├── main.dart        入口与首页
 │   ├── api.dart         HTTP 封装、URL 票据
-│   ├── secrets.dart     访问令牌（本仓库为空，需自行填写）
+│   ├── secrets.dart     访问令牌（默认空，通过 --dart-define 注入）
 │   ├── local_db.dart    本地缓存
 │   ├── pages/           聊天、群聊、朋友圈、记忆、设置…
 │   ├── miniapps/        小程序 WebView 容器
@@ -407,17 +406,31 @@ nginx 示例（把 `example.com` 换成你的域名）：
 server {
     listen 443 ssl http2;
     server_name example.com;
+    server_tokens off;
 
     ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
 
-    client_max_body_size 100m;
+    client_max_body_size 105m;
+    client_body_timeout 30s;
 
     location / {
         proxy_pass http://127.0.0.1:8001;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        # 必须用真实对端覆盖客户端传入的 XFF，禁止 $proxy_add_x_forwarded_for 拼接伪造值
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 300s;   # 长轮询需要更长的读超时
+    }
+
+    location ^~ /api/mini/ {
+        client_max_body_size 512k;
+        proxy_pass http://127.0.0.1:8001;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
     }
 
     # 管理后台额外加一层 Basic 认证
@@ -425,6 +438,22 @@ server {
         auth_basic "admin";
         auth_basic_user_file /etc/nginx/.htpasswd;
         proxy_pass http://127.0.0.1:8001;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location = /admin/login {
+        auth_basic "admin";
+        auth_basic_user_file /etc/nginx/.htpasswd;
+        client_max_body_size 16k;
+        client_body_timeout 15s;
+        proxy_pass http://127.0.0.1:8001;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
     }
 }
 ```
@@ -442,14 +471,14 @@ sudo certbot --nginx -d example.com
 
 ```bash
 cd app
-# 1) 填服务器地址：lib/api.dart、lib/log.dart、lib/notif.dart
-# 2) 填访问令牌：lib/secrets.dart
-# 3) 配置签名：cp android/key.properties.example android/key.properties
+# 凭据通过 --dart-define 注入，不写入仓库文件
 flutter pub get
-flutter build apk --release
+flutter build apk --release \
+  --dart-define=API_BASE=https://example.com \
+  --dart-define=STORIES_APP_TOKEN=<你的访问令牌>
 ```
 
-产物：`build/app/outputs/flutter-apk/app-release.apk`
+产物：`build/app/outputs/flutter-apk/app-release.apk`。APK 内的令牌可被提取，请只安装在自己的受信任设备上，不要公开分发带令牌的安装包。
 
 把 APK 放到服务器的 `uploads/` 目录，即可通过 `/uploads/Stories.apk` 提供更新下载。
 

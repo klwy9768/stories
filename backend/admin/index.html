@@ -93,8 +93,12 @@
 
 <script>
 const API = '';
-let TOKEN = localStorage.getItem('stories_token') || '';
+// 管理令牌只存 sessionStorage（关闭标签即清除，不长期落盘；兼容清理旧 localStorage）
+try { localStorage.removeItem('stories_token'); } catch (_) {}
+let TOKEN = sessionStorage.getItem('stories_token') || '';
 let CHARS = [];
+let MEDIA_TICKET = '';
+let MEDIA_TICKET_EXP = 0;
 
 function toast(msg, ms=2200) {
   const t = document.createElement('div');
@@ -108,13 +112,27 @@ function fmtTime(ts) {
   const d = new Date(Number(ts) * 1000);
   return isNaN(d.getTime()) ? '' : d.toLocaleString('zh-CN', {hour12: false});
 }
-// 媒体文件带管理令牌（服务端对 /media /uploads 校验 token）
+// 媒体文件只带短时效票据（后台登录后通过 /api/ticket 获取，不再把 7 天管理令牌拼进 URL）
 function tokUrl(u) {
   if (!u) return '';
   const s = String(u);
   if (s.startsWith('http')) return s;
+  if (!MEDIA_TICKET) return s;
   const sep = s.includes('?') ? '&' : '?';
-  return s + sep + 'token=' + TOKEN;
+  return s + sep + 'token=' + encodeURIComponent(MEDIA_TICKET);
+}
+async function ensureMediaTicket(force) {
+  if (!force && MEDIA_TICKET && MEDIA_TICKET_EXP > Date.now() / 1000 + 300) return MEDIA_TICKET;
+  try {
+    const r = await fetch('/api/ticket', { headers: { 'X-Admin-Token': TOKEN } });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const d = await r.json();
+    MEDIA_TICKET = d.ticket || '';
+    MEDIA_TICKET_EXP = Number(d.exp || 0);
+  } catch (_) {
+    MEDIA_TICKET = ''; MEDIA_TICKET_EXP = 0;
+  }
+  return MEDIA_TICKET;
 }
 
 // ===== 模型列表（真·下拉选择 + 自定义输入）=====
@@ -175,15 +193,17 @@ async function doLogin() {
     if (!r.ok) { errEl.textContent = `登录失败（HTTP ${r.status}）`; return; }
     const d = await r.json();
     if (!d.ok) { errEl.textContent = d.error || '登录失败'; return; }
-    TOKEN = d.token; localStorage.setItem('stories_token', TOKEN);
+    TOKEN = d.token; sessionStorage.setItem('stories_token', TOKEN);
+    await ensureMediaTicket(true);
     errEl.textContent = '';
     showApp();
   } catch (e) {
     errEl.textContent = '连接服务器失败，请稍后重试';
   }
 }
-function logout() { TOKEN=''; localStorage.removeItem('stories_token'); location.reload(); }
-function showApp() {
+function logout() { TOKEN=''; MEDIA_TICKET=''; MEDIA_TICKET_EXP=0; try { sessionStorage.removeItem('stories_token'); localStorage.removeItem('stories_token'); } catch (_) {} location.reload(); }
+async function showApp() {
+  await ensureMediaTicket();
   document.getElementById('login').classList.add('hidden');
   document.getElementById('app').classList.remove('hidden');
   switchTab('chars');
@@ -857,12 +877,12 @@ async function renderMoments() {
             <span class="tag ${m.author === 'user' ? '' : 'ok'}">${m.author === 'user' ? '我发的' : '角色发的'}</span>
             <span class="hint">#${m.id} · ${fmtTime(m.ts)} · ${esc(m.source || '')}</span>
             <span class="grow"></span>
-            <button class="small red" onclick="delMoment(${m.id})">删除动态</button>
+            <button class="small red" onclick="delMoment(${Number(m.id)||0})">删除动态</button>
           </div>
           <div style="margin:6px 0;white-space:pre-wrap">${esc(m.content || '')}</div>
           ${(m.images || []).map(u => `<img class="thumb" src="${esc(tokUrl(u))}" style="max-width:110px;max-height:110px;margin-right:4px">`).join('')}
-          <div class="hint">点赞：${(m.liked_by_user ? '我 ' : '') + ((m.like_names || []).join('、') || (m.liked_by_character ? '角色' : '')) || '无'}</div>
-          ${(m.comments || []).map(cm => `<div class="msg" style="margin-top:4px"><b>${cm.role === 'user' ? '我' : esc(cm.name || m.name)}</b>：${esc(cm.content)} <button class="small red" onclick="delMomentComment(${cm.id})">删</button></div>`).join('')}
+          <div class="hint">点赞：${esc((m.liked_by_user ? '我 ' : '') + ((m.like_names || []).join('、') || (m.liked_by_character ? '角色' : '')) || '无')}</div>
+          ${(m.comments || []).map(cm => `<div class="msg" style="margin-top:4px"><b>${cm.role === 'user' ? '我' : esc(cm.name || m.name)}</b>：${esc(cm.content)} <button class="small red" onclick="delMomentComment(${Number(cm.id)||0})">删</button></div>`).join('')}
         </div>`).join('') || '<div class="hint">还没有朋友圈动态</div>'}
     </div>`;
 }
@@ -1075,7 +1095,7 @@ async function renderSettings() {
         <label><input type="checkbox" id="s_search_en" style="width:auto" ${Number(s.search_enabled) !== 0 ? 'checked' : ''}> 启用联网搜索</label>
       </div>
       <div class="grid2" style="margin-top:8px">
-        <div><label class="f">Anysearch API Key</label><input id="s_search_key" value="${esc(s.search_api_key ?? '')}"></div>
+        <div><label class="f">Anysearch API Key</label><input id="s_search_key" type="password" autocomplete="new-password" value="" disabled placeholder="${s.search_api_key_set ? esc('已配置（来源 ' + (s.search_api_key_from || 'env') + '），不在页面回显/不入库') : '未配置：请在服务器 secrets.env 设置 ANYSEARCH_API_KEY'}"></div>
         <div><label class="f">单次结果数（1~10）</label><input id="s_search_n" type="number" value="${s.search_max_results ?? 5}"></div>
       </div>
       <div style="height:10px"></div>
@@ -1181,7 +1201,6 @@ async function saveSettings() {
     reminder_judge_prompt: document.getElementById('s_reminder_judge').value,
     reminder_prompt: document.getElementById('s_reminder_prompt').value,
     search_enabled: document.getElementById('s_search_en').checked ? 1 : 0,
-    search_api_key: document.getElementById('s_search_key').value.trim(),
     search_max_results: intOr('s_search_n', 5),
     moment_post_prompt: document.getElementById('s_moment_post').value.trim(),
     moment_comment_prompt: document.getElementById('s_moment_comment').value.trim(),
@@ -1280,7 +1299,7 @@ async function renderMemory() {
       ${keys.map(k => `<tr>
         <td>${esc(nameOf[k] || k)}</td><td>${scopes[k].count}</td><td>${scopes[k].dormant}</td>
         <td>${scopes[k].pinned}</td><td>${scopes[k].mb} MB</td><td>#${scopes[k].last_mid}</td>
-        <td><button onclick="memOpen('${k}')">查看记忆</button></td></tr>`).join('')}
+        <td><button data-scope="${esc(k)}" onclick="memOpen(this.dataset.scope)">查看记忆</button></td></tr>`).join('')}
       </tbody></table>
     </div>
     <div class="card" id="mem_list_card" style="display:none"></div>
@@ -1373,7 +1392,7 @@ async function memReindex(rebuild) {
 
 // boot
 if (TOKEN) {
-  api('/admin/api/characters').then(() => showApp()).catch(() => { TOKEN=''; localStorage.removeItem('stories_token'); });
+  api('/admin/api/characters').then(() => showApp()).catch(() => { TOKEN=''; try { sessionStorage.removeItem('stories_token'); } catch (_) {} });
 }
 </script>
 </body>

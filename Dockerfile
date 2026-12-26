@@ -1,22 +1,32 @@
-FROM python:3.11-slim
+FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 
 WORKDIR /app
 
-COPY backend/ /app/
+# 白名单拷贝运行期文件（测试/探针/密钥/缓存由 .dockerignore 与 glob 双重排除）
+COPY backend/*.py /app/
+COPY backend/admin/ /app/admin/
+COPY backend/miniapps/ /app/miniapps/
 
-RUN pip install --no-cache-dir \
+ARG PIP_INDEX_URL=https://pypi.org/simple
+RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" \
     fastapi==0.141.1 \
     starlette==1.10.0 \
     uvicorn==0.52.4 \
     pydantic==2.13.5 \
     python-multipart==0.0.32 \
     opencc-python-reimplemented==0.1.7 \
-    numpy==2.3.4 \
-    -i https://pypi.tuna.tsinghua.edu.cn/simple
+    numpy==2.3.4
 
-RUN mkdir -p /app/data
+# 非 root 运行（宿主机挂载的数据目录需 chown 10001:10001）
+RUN groupadd --gid 10001 stories \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin stories \
+    && mkdir -p /app/data \
+    && chown -R 10001:10001 /app
 
+USER 10001:10001
 ENV STORIES_DATA_DIR=/app/data
+ENV TZ=Asia/Shanghai
+ENV PYTHONUNBUFFERED=1
 
 EXPOSE 8001
 

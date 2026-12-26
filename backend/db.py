@@ -1970,6 +1970,12 @@ def recall_log_recent(limit: int = 50):
 # ============ 小程序（mini programs） ============
 
 MINI_KV_MAX_CHARS = 200000
+# 小程序 KV / 事件表硬配额（防票据或 App 凭据无限写入撑爆 SQLite 磁盘）
+MINI_KV_MAX_ROWS_TOTAL = 1000
+MINI_KV_MAX_ROWS_PER_APP = 64
+MINI_KV_MAX_TOTAL_CHARS = 2000000
+MINI_EVENTS_MAX_ROWS = 5000
+MINI_EVENT_DEDUPE_WINDOW_ROWS = 20
 
 
 def mini_kv_set(app: str, k: str, value_json: str):
@@ -1978,11 +1984,26 @@ def mini_kv_set(app: str, k: str, value_json: str):
     v = str(value_json or "")
     if len(v) > MINI_KV_MAX_CHARS:
         raise ValueError("value too large (max %d chars)" % MINI_KV_MAX_CHARS)
+    app = str(app or "")[:32]
+    k = str(k or "")[:64]
     conn = get_conn()
+    old = conn.execute(
+        "SELECT LENGTH(value) AS n FROM mini_kv WHERE app=? AND k=?", (app, k)).fetchone()
+    if not old:
+        total_rows = int(conn.execute("SELECT COUNT(*) AS c FROM mini_kv").fetchone()["c"] or 0)
+        app_rows = int(conn.execute(
+            "SELECT COUNT(*) AS c FROM mini_kv WHERE app=?", (app,)).fetchone()["c"] or 0)
+        if total_rows >= MINI_KV_MAX_ROWS_TOTAL or app_rows >= MINI_KV_MAX_ROWS_PER_APP:
+            raise ValueError("mini kv quota exceeded")
+    total_chars = int(conn.execute(
+        "SELECT COALESCE(SUM(LENGTH(value)), 0) AS n FROM mini_kv").fetchone()["n"] or 0)
+    old_len = int(old["n"] or 0) if old else 0
+    if total_chars - old_len + len(v) > MINI_KV_MAX_TOTAL_CHARS:
+        raise ValueError("mini kv quota exceeded")
     conn.execute(
         "INSERT INTO mini_kv (app, k, value, updated_at) VALUES (?,?,?,?) "
         "ON CONFLICT(app, k) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-        (str(app or "")[:32], str(k or "")[:64], v, time.time()))
+        (app, k, v, time.time()))
     conn.commit()
 
 
@@ -2000,16 +2021,25 @@ def mini_event_add(app: str, content: str, cid: int = 0) -> int:
     if not content:
         return 0
     cid = int(cid or 0)
-    # 简单去重：同 app 同内容 90 秒内只记一次（按角色分别去重，避免误伤其他角色）
-    row = conn.execute(
-        "SELECT content, cid, created_at FROM mini_events WHERE app=? ORDER BY id DESC LIMIT 1",
-        (str(app or "")[:32],)).fetchone()
-    if (row and row["content"] == content and int(row["cid"] or 0) == cid
-            and time.time() - float(row["created_at"] or 0) < 90):
+    app_s = str(app or "")[:32]
+    # 去重：同 app + cid 最近 20 条且 90 秒内只记一次（原实现只看最后 1 条，A/B 交替即可绕过）
+    cutoff = time.time() - 90
+    rows = conn.execute(
+        "SELECT content FROM mini_events WHERE app=? AND cid=? AND created_at>=? "
+        "ORDER BY id DESC LIMIT ?",
+        (app_s, cid, cutoff, MINI_EVENT_DEDUPE_WINDOW_ROWS)).fetchall()
+    if any(str(r["content"] or "") == content for r in rows):
         return 0
     cur = conn.execute(
         "INSERT INTO mini_events (app, content, cid, created_at) VALUES (?,?,?,?)",
-        (str(app or "")[:32], content, cid, time.time()))
+        (app_s, content, cid, time.time()))
+    # 硬上限：超过后滚动删除最旧记录，避免无限增长
+    cnt = int(conn.execute("SELECT COUNT(*) AS c FROM mini_events").fetchone()["c"] or 0)
+    if cnt > MINI_EVENTS_MAX_ROWS:
+        conn.execute(
+            "DELETE FROM mini_events WHERE id IN ("
+            "SELECT id FROM mini_events ORDER BY id ASC LIMIT ?)",
+            (cnt - MINI_EVENTS_MAX_ROWS,))
     conn.commit()
     return cur.lastrowid
 

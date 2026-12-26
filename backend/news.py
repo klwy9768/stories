@@ -10,17 +10,16 @@
 - 去重：同一 URL 只入库一次；旧的（>7 天）自动清理
 """
 import html as _html
-import ipaddress
 import json
 import os
 import re
-import socket
 import time
 import urllib.parse
 import urllib.request
 
 import db
 import media
+import netguard
 import logger as _logger
 
 try:
@@ -124,43 +123,13 @@ def _domain_match(d: str, p: str) -> bool:
 
 
 def _host_public(url: str) -> bool:
-    """SSRF 防护：拒绝内网/环回/保留地址（下载图片/视频前调用）"""
-    try:
-        host = urllib.parse.urlparse(url).hostname or ""
-    except Exception:
-        return False
-    if not host:
-        return False
-    try:
-        infos = socket.getaddrinfo(host, None)
-    except Exception:
-        return False
-    if not infos:
-        return False
-    for info in infos:
-        ip = str(info[4][0]).split("%")[0]
-        try:
-            addr = ipaddress.ip_address(ip)
-        except Exception:
-            return False
-        if (addr.is_private or addr.is_loopback or addr.is_link_local
-                or addr.is_reserved or addr.is_multicast or addr.is_unspecified):
-            return False
-    return True
+    """SSRF 防护：仅允许解析到公网 IP 的 http/https（拒绝内网/环回/CGNAT/映射地址等）"""
+    return netguard.host_public(url)
 
 
 def _open_safe(req, timeout):
-    """统一网络出口：自动跟随重定向，但 301/302/307 的每一跳都重新做 SSRF 校验。
-    原实现只校验初始 URL，urlopen 跟随重定向后会绕过检查（可跳内网并落盘）。"""
-    class _SafeRedirect(urllib.request.HTTPRedirectHandler):
-        max_redirections = 5
-
-        def redirect_request(self, r, fp, code, msg, headers, newurl):
-            if not _host_public(newurl):
-                raise urllib.error.HTTPError(r.full_url, code, "redirect to private host blocked", headers, fp)
-            return super().redirect_request(r, fp, code, msg, headers, newurl)
-
-    return urllib.request.build_opener(_SafeRedirect).open(req, timeout=timeout)
+    """统一网络出口：仅允许公网 http(s)，重定向每跳复检，连接固定到已校验 IP（防 DNS TOCTOU）。"""
+    return netguard.open_safe(req, timeout)
 
 
 def _prefer_rank(url: str) -> int:
@@ -601,7 +570,10 @@ def _download_mp4(url: str, referer: str = "") -> str:
         ctype = (r.headers.get("Content-Type") or "").lower()
         if "video" not in ctype and not url.lower().endswith(".mp4"):
             return ""
-        data = r.read(90 * 1024 * 1024)
+        cap = 90 * 1024 * 1024
+        data = r.read(cap + 1)
+        if len(data) > cap:
+            return ""
     if len(data) < 60 * 1024:
         return ""
     path = _video_target(".mp4")
@@ -615,7 +587,10 @@ def _download_hls(url: str, referer: str = "") -> str:
     if referer:
         headers["Referer"] = referer
     with _open_safe(urllib.request.Request(url, headers=headers), 30) as r:
-        playlist = r.read().decode("utf-8", "replace")
+        raw_pl = r.read(2 * 1024 * 1024 + 1)
+    if len(raw_pl) > 2 * 1024 * 1024:
+        return ""
+    playlist = raw_pl.decode("utf-8", "replace")
     if "#EXT-X-KEY" in playlist:  # 加密流不处理
         return ""
     base = url.rsplit("/", 1)[0] + "/"
@@ -820,7 +795,9 @@ def download_image(img_url: str, referer: str = "") -> str:
             ctype = (r.headers.get("Content-Type") or "").lower()
             if not ctype.startswith("image/"):
                 return ""
-            data = r.read(4 * 1024 * 1024)
+            data = r.read(4 * 1024 * 1024 + 1)
+            if len(data) > 4 * 1024 * 1024:
+                return ""
         if len(data) < 1024:
             return ""
         ext = ".jpg"

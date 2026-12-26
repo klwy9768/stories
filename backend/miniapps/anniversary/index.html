@@ -52,7 +52,8 @@ function nextOf(ds) {
 
 function render() {
   var now = new Date(); now.setHours(0, 0, 0, 0);
-  var rows = items.map(function (it) {
+  var rows = items.map(function (it, idx) { return { it: (it && typeof it === 'object') ? it : {}, idx: idx }; }).map(function (o) {
+    var it = o.it;
     var t = nextOf(it.date);
     var days = Math.round((t - now) / 86400000);
     var label = days === 0 ? '<b style="color:#FA5151">就是今天！</b>' : '还有 <b>' + days + '</b> 天';
@@ -62,10 +63,10 @@ function render() {
     if (days === 0 && years > 0) extra = ' · ' + years + ' 周年';
     else if (days === 0) extra = ' · 第 ' + (Math.round((now - d0) / 86400000) + 1) + ' 天';
     var tag = '<span class="pill">' + MINI.esc(ownerLabel(it)) + '</span>';
-    return { it: it, days: days, html: '<li><div class="grow">' + MINI.esc(it.name) + tag +
+    return { days: days, html: '<li><div class="grow">' + MINI.esc(it.name) + tag +
       '<div class="sub">' + (t.getMonth() + 1) + '月' + t.getDate() + '日' + extra +
       (it.note ? ' · ' + MINI.esc(it.note) : '') + '</div></div><div>' + label + '</div>' +
-      '<button class="ghost mini" onclick="del(' + it.id + ')">删</button></li>' };
+      '<button class="ghost mini" data-act="del" data-idx="' + o.idx + '">删</button></li>' };
   }).sort(function (a, b) { return a.days - b.days; });
   document.getElementById('list').innerHTML = rows.map(function (x) { return x.html; }).join('') ||
     '<li class="empt">还没有纪念日，添加一个吧</li>';
@@ -93,10 +94,14 @@ function add() {
   render();
 }
 
-function del(id) {
-  items = items.filter(function (x) { return x.id !== id; });
+function del(idx) {
+  items.splice(idx, 1);
   save().then(render);
 }
+document.getElementById('list').addEventListener('click', function (e) {
+  var btn = e.target && e.target.closest ? e.target.closest('button[data-act="del"]') : null;
+  if (btn) del(Number(btn.dataset.idx));
+});
 
 function notifyToday() {
   var now = new Date();

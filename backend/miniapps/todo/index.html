@@ -33,20 +33,26 @@
 <script>
 var items = [];
 function save() { return MINI.kvSet('todo', 'items', items.slice(-300)); }
+function itemObj(x) { return (x && typeof x === 'object') ? x : {}; }
 
 function render() {
-  var open = items.filter(function (x) { return !x.done; });
-  var closed = items.filter(function (x) { return x.done; });
+  var open = [], closed = [];
+  items.forEach(function (it, idx) {
+    var o = { it: itemObj(it), idx: idx };
+    if (o.it.done) closed.push(o); else open.push(o);
+  });
   document.getElementById('cnt').textContent = open.length;
-  document.getElementById('open').innerHTML = open.map(function (it) {
-    return '<li><input type="checkbox" style="flex:none;width:20px;height:20px" onclick="toggle(' + it.id + ')">' +
+  document.getElementById('open').innerHTML = open.map(function (o) {
+    var it = o.it;
+    return '<li><input type="checkbox" class="todo-cb" data-idx="' + o.idx + '" style="flex:none;width:20px;height:20px">' +
       '<div class="grow">' + MINI.esc(it.text) + '</div>' +
-      '<button class="ghost mini" onclick="del(' + it.id + ')">删</button></li>';
+      '<button class="ghost mini" data-act="del" data-idx="' + o.idx + '">删</button></li>';
   }).join('') || '<li class="empt">太棒了，没有待办！</li>';
-  document.getElementById('closed').innerHTML = closed.slice(0, 20).reverse().map(function (it) {
+  document.getElementById('closed').innerHTML = closed.slice(0, 20).reverse().map(function (o) {
+    var it = o.it;
     return '<li><input type="checkbox" checked disabled style="flex:none;width:20px;height:20px">' +
       '<div class="grow done">' + MINI.esc(it.text) + '</div>' +
-      '<button class="ghost mini" onclick="del(' + it.id + ')">删</button></li>';
+      '<button class="ghost mini" data-act="del" data-idx="' + o.idx + '">删</button></li>';
   }).join('') || '<li class="empt">还没有完成的任务</li>';
 }
 
@@ -61,9 +67,9 @@ function add() {
   render();
 }
 
-function toggle(id) {
-  var it = items.filter(function (x) { return x.id === id; })[0];
-  if (!it) return;
+function toggle(idx) {
+  var it = items[idx];
+  if (!it || typeof it !== 'object') return;
   it.done = !it.done;
   save().then(function () {
     if (it.done) MINI.event('todo', '完成了待办：' + it.text);
@@ -71,10 +77,21 @@ function toggle(id) {
   render();
 }
 
-function del(id) {
-  items = items.filter(function (x) { return x.id !== id; });
+function del(idx) {
+  items.splice(idx, 1);
   save().then(render);
 }
+
+function onListClick(e) {
+  var btn = e.target && e.target.closest ? e.target.closest('button[data-act="del"]') : null;
+  if (btn) del(Number(btn.dataset.idx));
+}
+document.getElementById('open').addEventListener('click', onListClick);
+document.getElementById('closed').addEventListener('click', onListClick);
+document.getElementById('open').addEventListener('change', function (e) {
+  var cb = e.target;
+  if (cb && cb.classList && cb.classList.contains('todo-cb')) toggle(Number(cb.dataset.idx));
+});
 
 MINI.kvGet('todo', 'items').then(function (r) {
   items = Array.isArray(r.value) ? r.value : [];

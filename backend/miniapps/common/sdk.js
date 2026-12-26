@@ -1,13 +1,22 @@
-// Stories 小程序公共 SDK：token 注入 + API 封装（所有小程序共用）
+// Stories 小程序公共 SDK：凭证只走请求头，初始化后立刻从地址栏移除 token
 (function () {
   var qs = new URLSearchParams(location.search);
   var TOKEN = qs.get('token') || '';
+  try {
+    if (qs.has('token')) {
+      qs.delete('token');
+      var q = qs.toString();
+      history.replaceState(null, '', location.pathname + (q ? '?' + q : '') + location.hash);
+    }
+  } catch (_) {}
   function api(path, opts) {
     opts = opts || {};
-    var url = path + (path.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(TOKEN);
-    return fetch(url, {
+    var headers = { 'Content-Type': 'application/json' };
+    if (TOKEN) headers['X-App-Token'] = TOKEN;
+    return fetch(path, {
       method: opts.method || 'GET',
-      headers: { 'Content-Type': 'application/json', 'X-App-Token': TOKEN },
+      headers: headers,
+      credentials: 'same-origin',
       body: opts.body ? JSON.stringify(opts.body) : undefined
     }).then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -15,7 +24,6 @@
     });
   }
   window.MINI = {
-    token: TOKEN,
     api: api,
     kvGet: function (app, key) {
       return api('/api/mini/kv?app=' + encodeURIComponent(app) + '&key=' + encodeURIComponent(key));
