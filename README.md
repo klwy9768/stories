@@ -429,7 +429,7 @@ credential exposure.
   from git and Docker images.
 - **Runtime isolation**: the Docker image runs as non-root **UID/GID 10001**, contains no tests or probe
   files, uses a pinned base-image digest, and keeps all persistent data on an explicit data volume.
-  See [Security testing](#development--tests) and `backend/test_security*.py` for regression coverage.
+  See [Development & tests](#development--tests) and `backend/test_security*.py` for regression coverage.
 
 ---
 
