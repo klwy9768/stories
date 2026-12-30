@@ -361,7 +361,7 @@ Minimal example using a built-in allow-listed pair:
 ## AI location (fold world)
 
 - Each character lives on a 14-node point-and-line map (`backend/world_graph.py`). Position is a continuous coordinate (1 unit ≈ 1 minute of walking) stored in `char_position`; it survives restarts.
-- **Backend-only state**: the position is never shown in the UI. `ai._world_context_text()` injects it into the chat prompt (idle: tells the character where it currently is, e.g. at home; moving: route + elapsed + ETA; reroutes mention it).
+- **Backend-only state**: the position is never shown in the UI. `ai._world_context_text()` injects the character's location into the chat prompt (idle: tells the character their current location, e.g. at home; moving: route + elapsed + ETA; reroutes are mentioned explicitly).
 - **Plans**: after the last message, an idle gap of `travel_idle_secs` (default 300s) triggers one LLM decision; without new messages it re-decides every `travel_rejudge_secs` (default 1800s). No judging while moving or while a plan is pending; at most 3 concurrent decisions.
 - **Movement**: the judge returns `{go, to, after_min, reason}`. At the planned time (or immediately) the shorter of “straight shortcut” and “walk the graph” is used; a new plan while moving reroutes from the current point; arrival is recorded in `position_logs`.
 - **Failure-safe**: timeout / invalid JSON / unknown destination → up to 3 retries, then stay put. Chinese place names are accepted; the Chinese names for home and the legacy apartment name both map to `apartment`.
