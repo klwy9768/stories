@@ -4,12 +4,17 @@
 """Stories 媒体：MiniMax 语音（音色克隆）+ Seedream 照片 + 图片识别"""
 import base64
 import hashlib
+import io
 import json
 import os
+import shutil
+import subprocess
+import tempfile
 import threading
 import time as _time
 import urllib.request
 import urllib.error
+import wave
 
 import logger as logmod
 import db
@@ -721,8 +726,139 @@ def _audio_call(path: str, model: str, prompt: str) -> str:
         return ""
 
 
+# DeepSeek ASR（/v1/tools/asr）限制：≤8MiB、≤120 秒、16-bit PCM WAV 或 Ogg Opus
+_ASR_MAX_BYTES = 8 * 1024 * 1024
+_ASR_CHUNK_SECONDS = 110            # 单块留 10 秒余量，避免踩 120 秒上限
+_ASR_MAX_TOTAL_SECONDS = 600        # 超过 10 分钟的语音不走 ASR，交回旧多模态链路
+_ASR_WAV_RATES = {8000, 16000, 22050, 24000, 32000, 44100, 48000}
+
+
+def _asr_ffmpeg_bin() -> str:
+    return os.environ.get("STORIES_FFMPEG") or shutil.which("ffmpeg") or ""
+
+
+def _asr_ffmpeg_to_wav(src: str, dst: str) -> bool:
+    """用 ffmpeg 把任意音频统一转成 16kHz 单声道 16-bit PCM WAV（带超时与 10 分钟截断探测）。"""
+    ffmpeg = _asr_ffmpeg_bin()
+    if not ffmpeg:
+        return False
+    cmd = [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-i", src, "-t", str(_ASR_MAX_TOTAL_SECONDS + 2),
+        "-vn", "-sn", "-dn", "-map_metadata", "-1",
+        "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav", dst,
+    ]
+    try:
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=60, check=False)
+        return p.returncode == 0 and os.path.isfile(dst) and os.path.getsize(dst) > 44
+    except Exception as e:
+        _log(f"[media] 语音转码失败: {e}")
+        return False
+
+
+def _asr_wav_chunks_from_reader(wf) -> "list[bytes] | None":
+    """把已打开的 16-bit PCM WAV 切成 DeepSeek ASR 可接受的字节块（内存内重写 WAV 头）。"""
+    try:
+        nch, sw, rate = wf.getnchannels(), wf.getsampwidth(), wf.getframerate()
+        if sw != 2 or rate not in _ASR_WAV_RATES or nch not in (1, 2):
+            return None
+        total_frames = wf.getnframes()
+        if total_frames <= 0 or total_frames > rate * _ASR_MAX_TOTAL_SECONDS:
+            return None
+        by_size = max(1, (_ASR_MAX_BYTES - 1024) // (nch * sw))
+        chunk_frames = max(1, min(rate * _ASR_CHUNK_SECONDS, by_size))
+        chunks = []
+        while True:
+            frames = wf.readframes(chunk_frames)
+            if not frames:
+                break
+            bio = io.BytesIO()
+            out = wave.open(bio, "wb")
+            try:
+                out.setnchannels(nch)
+                out.setsampwidth(sw)
+                out.setframerate(rate)
+                out.writeframes(frames)
+            finally:
+                out.close()
+            data = bio.getvalue()
+            if len(data) > _ASR_MAX_BYTES:
+                return None
+            chunks.append(data)
+        return chunks or None
+    except Exception:
+        return None
+
+
+def _asr_direct_wav_chunks(path: str):
+    try:
+        with wave.open(path, "rb") as wf:
+            return _asr_wav_chunks_from_reader(wf)
+    except Exception:
+        return None
+
+
+def _asr_chunks(path: str):
+    """把上传语音准备为 ASR WAV 块；转码失败/格式不支持/时长超标返回 None（上层回退旧链路）。"""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        if os.path.getsize(path) <= 0:
+            return None
+    except Exception:
+        return None
+    if _asr_ffmpeg_bin():
+        tmp = ""
+        try:
+            tmp = tempfile.mkdtemp(prefix="stories_asr_")
+            out_wav = os.path.join(tmp, "audio.wav")
+            if not _asr_ffmpeg_to_wav(path, out_wav):
+                return None
+            return _asr_direct_wav_chunks(out_wav)
+        finally:
+            if tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+    # 没有 ffmpeg 时，只接受已经是合规 WAV 的音频；其他格式交回旧多模态转述
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".wav":
+        return _asr_direct_wav_chunks(path)
+    return None
+
+
+def _deepseek_asr(path: str):
+    """DeepSeek 语音识别；返回 str（成功，可能为空串）或 None（不可用/失败，需回退）。"""
+    chunks = _asr_chunks(path)
+    if not chunks:
+        return None
+    try:
+        import ai as _ai  # 延迟导入（ai 模块顶层已 import media，避免循环引用）
+    except Exception:
+        return None
+    parts = []
+    for wav in chunks:
+        out = _ai.deepseek_asr(wav, filename="audio.wav", timeout=120)
+        if out is None:
+            return None
+        if out:
+            parts.append(out)
+    text = ""
+    for p in parts:
+        if text and text[-1].isascii() and text[-1].isalnum() and p[0].isascii() and p[0].isalnum():
+            text += " "
+        text += p
+    return text.strip()
+
+
 def transcribe_audio(path: str) -> str:
-    """语音转述：与图片转述共用同一多模态模型设置（插件合一），失败自动回退豆包。"""
+    """语音转写：优先 DeepSeek 官方语音识别接口；失败/格式不支持/超长时回退原多模态转述链路。"""
+    try:
+        out = _deepseek_asr(path)
+    except Exception as e:
+        _log(f"[media] DeepSeek 语音识别异常，回退多模态转述: {e}")
+        out = None
+    if out is not None:
+        return out
     model = _setting("image_desc_model", DEFAULT_IMAGE_DESC_MODEL) or DEFAULT_IMAGE_DESC_MODEL
     prompt = _setting("voice_desc_prompt", DEFAULT_VOICE_PROMPT) or DEFAULT_VOICE_PROMPT
     out = _audio_call(path, model, prompt)

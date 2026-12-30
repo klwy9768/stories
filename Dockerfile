@@ -8,6 +8,8 @@ COPY backend/admin/ /app/admin/
 COPY backend/miniapps/ /app/miniapps/
 
 ARG PIP_INDEX_URL=https://pypi.org/simple
+# imageio-ffmpeg 自带静态 ffmpeg（0.7.0 wheel 约 28MB，比 apt 安装快/小），
+# 用于把 App 上传的 m4a/aac 等语音转成 DeepSeek 语音识别要求的 16-bit PCM WAV
 RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" \
     fastapi==0.141.1 \
     starlette==1.10.0 \
@@ -15,7 +17,9 @@ RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" \
     pydantic==2.13.5 \
     python-multipart==0.0.32 \
     opencc-python-reimplemented==0.1.7 \
-    numpy==2.3.4
+    numpy==2.3.4 \
+    imageio-ffmpeg==0.7.0 \
+    && ln -sf "$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" /usr/local/bin/ffmpeg
 
 # 非 root 运行（宿主机挂载的数据目录需 chown 10001:10001）
 RUN groupadd --gid 10001 stories \

@@ -165,6 +165,104 @@ check("表情消息已发送",
       len(st) == 1 and st[0]["media_url"] == "/uploads/stickers/st_test.png",
       str(st[-1] if st else None)[:80])
 
+print("\n[4] 语音转写：DeepSeek ASR 优先 + 回退")
+import wave as _wave
+import ai as _ai
+
+wav_path = os.path.join(TEST_DATA, "asr_test.wav")
+with _wave.open(wav_path, "wb") as _wf:
+    _wf.setnchannels(1)
+    _wf.setsampwidth(2)
+    _wf.setframerate(16000)
+    _wf.writeframes(b"\x00\x00" * 16000)
+_ch = media._asr_direct_wav_chunks(wav_path)
+check("WAV 切片为合规 ASR 请求块",
+      bool(_ch) and len(_ch) == 1 and _ch[0][:4] == b"RIFF" and len(_ch[0]) < media._ASR_MAX_BYTES,
+      str((len(_ch or []), len((_ch or [b""])[0]))))
+
+long_wav = os.path.join(TEST_DATA, "asr_long.wav")
+with _wave.open(long_wav, "wb") as _wf:
+    _wf.setnchannels(1)
+    _wf.setsampwidth(2)
+    _wf.setframerate(16000)
+    _wf.writeframes(b"\x00\x00" * (16000 * 225))
+_ch2 = media._asr_direct_wav_chunks(long_wav)
+check("超过 120s 的 WAV 自动分块（每块 ≤110s / 8MiB）",
+      bool(_ch2) and len(_ch2) == 3 and all(len(c) < media._ASR_MAX_BYTES for c in _ch2),
+      str(len(_ch2 or [])))
+
+_orig_chunks = media._asr_chunks
+_orig_audio_call = media._audio_call
+_orig_ds = _ai.deepseek_asr
+_acalls = []
+media._asr_chunks = lambda p: _ch
+_ai.deepseek_asr = lambda data, filename="audio.wav", timeout=120: "  你好世界  "
+media._audio_call = lambda p, m, pr: (_acalls.append(m) or "旧转述")
+try:
+    r = media.transcribe_audio(wav_path)
+    check("优先走 DeepSeek ASR 且不回退", r == "你好世界" and not _acalls, repr(r))
+    _ai.deepseek_asr = lambda *a, **k: ""
+    r = media.transcribe_audio(wav_path)
+    check("ASR 成功但空文本不误回退", r == "" and not _acalls, repr(r))
+    _ai.deepseek_asr = lambda *a, **k: None
+    r = media.transcribe_audio(wav_path)
+    check("ASR 失败回退旧转述链路", r == "旧转述" and len(_acalls) == 1, repr(r))
+finally:
+    media._asr_chunks = _orig_chunks
+    media._audio_call = _orig_audio_call
+    _ai.deepseek_asr = _orig_ds
+    _acalls.clear()
+
+_orig_open = _ai.urllib.request.urlopen
+_orig_keys = _ai._deepseek_keys
+_orig_base = _ai._deepseek_base_of
+_seen = {}
+
+
+class _AsrResp:
+    def __init__(self, payload):
+        self._b = json.dumps(payload).encode("utf-8")
+
+    def read(self, n=-1):
+        return self._b if n is None or n < 0 else self._b[:n]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _fake_asr_open(req, timeout=0):
+    _seen["url"] = req.full_url
+    _seen["auth"] = req.get_header("Authorization")
+    _seen["body"] = req.data or b""
+    return _AsrResp({"request_id": "r1", "text": "识别结果", "duration_ms": 1200})
+
+
+_ai._deepseek_keys = lambda: ["sk-unit-test-1"]
+_ai._deepseek_base_of = lambda keys: {keys[0]: "https://api.deepseek.com/v1"}
+_ai.urllib.request.urlopen = _fake_asr_open
+try:
+    r = _ai.deepseek_asr(b"RIFF....WAVE", "audio.wav")
+    check("ASR 调用 /v1/tools/asr 的 multipart file 字段",
+          r == "识别结果" and _seen.get("url") == "https://api.deepseek.com/v1/tools/asr"
+          and b'name="file"' in _seen.get("body", b"")
+          and b"RIFF....WAVE" in _seen.get("body", b""), str(_seen.get("url")))
+    check("ASR 请求带 Bearer 鉴权", _seen.get("auth") == "Bearer sk-unit-test-1",
+          str(_seen.get("auth"))[:20])
+    _ai._deepseek_base_of = lambda keys: {keys[0]: "https://relay.example.com/v1"}
+    _called = []
+    _ai.urllib.request.urlopen = lambda req, timeout=0: (_called.append(1) or _AsrResp({}))
+    r = _ai.deepseek_asr(b"RIFF....WAVE", "audio.wav")
+    check("非官方 base 跳过 ASR（不误发中转）", r is None and not _called, str(r))
+    r = _ai.deepseek_asr(b"x" * (8 * 1024 * 1024 + 1), "audio.wav")
+    check("ASR 超过 8MiB 直接拒绝", r is None, str(r))
+finally:
+    _ai.urllib.request.urlopen = _orig_open
+    _ai._deepseek_keys = _orig_keys
+    _ai._deepseek_base_of = _orig_base
+
 print("\n" + "=" * 60)
 print("结果：%d 通过，%d 失败" % (ok, fail))
 

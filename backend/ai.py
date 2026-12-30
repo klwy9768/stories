@@ -14,6 +14,7 @@ import time as _time
 import urllib.request
 import urllib.error
 import urllib.parse
+import uuid
 
 import db
 import knowledge
@@ -675,6 +676,88 @@ def deepseek_pool_chat(payload: dict, timeout: int = 90) -> str:
             _key_mark_failed(key)
             continue
     return ""
+
+
+def deepseek_asr(audio_bytes: bytes, filename: str = "audio.wav", timeout: int = 120):
+    """DeepSeek 语音识别（官方 POST /v1/tools/asr，multipart/form-data 的 file 字段）。
+
+    audio_bytes 需为 16-bit PCM WAV 或 Ogg Opus，≤8MiB 且 ≤120 秒（由调用方保证）。
+    成功返回转写文本（可能为空串）；没有可用的官方 Key 或请求失败返回 None。
+    仅官方 api.deepseek.com 支持 ASR，自定义/中转 base 自动跳过。
+    """
+    try:
+        if not audio_bytes or len(audio_bytes) > 8 * 1024 * 1024:
+            return None
+    except Exception:
+        return None
+    keys = _deepseek_keys()
+    if not keys:
+        _log("[ai] deepseek asr 未配置 API Key")
+        return None
+    base_of = _deepseek_base_of(keys)
+    official = [k for k in keys if _is_official_ds_base(base_of.get(k) or DEEPSEEK_BASE)]
+    if not official:
+        _log("[ai] deepseek asr 无官方账号可用（跳过）")
+        return None
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", str(filename or "audio.wav")) or "audio.wav"
+    ctype = "audio/wav" if safe_name.lower().endswith(".wav") else "application/octet-stream"
+    for key in _key_order(official, "__aux__"):
+        base = (base_of.get(key) or DEEPSEEK_BASE).rstrip("/")
+        boundary = "----StoriesASR" + uuid.uuid4().hex
+        head = (
+            f'--{boundary}\r\n'
+            f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+            f'Content-Type: {ctype}\r\n\r\n'
+        ).encode("utf-8")
+        tail = f"\r\n--{boundary}--\r\n".encode("ascii")
+        req = urllib.request.Request(
+            base + "/tools/asr",
+            data=head + audio_bytes + tail,
+            headers={
+                "Authorization": "Bearer " + key,
+                "Content-Type": "multipart/form-data; boundary=" + boundary,
+            },
+        )
+        t0 = _time.time()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                resp = json.loads(r.read().decode("utf-8", "replace"))
+            if not isinstance(resp, dict):
+                _log("[ai] deepseek asr 响应格式异常")
+                return None
+            text = str(resp.get("text") or "").strip()
+            _log(f"[ai] deepseek asr 完成 ({( _time.time()-t0):.1f}s) 账号=…{key[-4:]} "
+                 f"duration_ms={resp.get('duration_ms', '?')} 字数={len(text)}")
+            return text
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", errors="ignore")[:200]
+            except Exception:
+                pass
+            if e.code in (400, 408, 413):
+                # 音频格式/大小/上传不符合接口要求：换 Key 也不会成功，交回上层回退
+                _log(f"[ai] deepseek asr 请求不被接受 HTTP {e.code}: {body}")
+                return None
+            _bal = _is_balance_err(body)
+            if e.code in (401, 402, 403) or _bal:
+                _key_mark_failed(key, 3600.0)
+            elif e.code == 429:
+                # ASR 并发上限：只短冷却，避免把对话账号冷却太久
+                _key_mark_failed(key, 60.0)
+            elif e.code >= 500:
+                _key_mark_failed(key, _fail_cooldown(e.code))
+            else:
+                _log(f"[ai] deepseek asr 失败 HTTP {e.code}: {body}")
+                return None
+            _log(f"[ai] deepseek asr key…{key[-4:]} 失败 HTTP {e.code}"
+                 f"{'（余额类）' if _bal else ''}，换 Key 重试")
+            continue
+        except Exception as e:
+            _key_mark_failed(key)
+            _log(f"[ai] deepseek asr key…{key[-4:]} 异常: {e}")
+            continue
+    return None
 
 
 _DS_MODELS_CACHE = {"ts": 0.0, "ids": set()}

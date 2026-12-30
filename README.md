@@ -39,8 +39,8 @@ Moments, mini apps, emoji panel, WeChat green, and more. See
 | Moments | Characters post automatically, comment, reply, and like |
 | Proactive messages | Characters start a conversation after a period of silence (timing and topic chosen by a model) |
 | Long-term memory | Automatic ingestion, hybrid vector + keyword retrieval, time decay, reranking, proactive recall, forgetting curve |
-| Voice | TTS with 8 emotions and voice tuning, mixed text/voice delivery, quota control, content-hash cache; user voice uploads validate audio headers, enforce independent rate limits and delete temporary files when nothing is sent |
-| Media | Image/video generation, image captioning, video understanding, speech transcription |
+| Voice | TTS with 8 emotions and voice tuning, mixed text/voice delivery, quota control, content-hash cache; user voice uploads validate audio headers, enforce independent rate limits and delete temporary files when nothing is sent; speech-to-text uses DeepSeek ASR (`/v1/tools/asr`) with local ffmpeg WAV normalization and automatic fallback to the multimodal transcription chain |
+| Media | Image/video generation, image captioning, video understanding, speech transcription (DeepSeek ASR first, multimodal fallback) |
 | World state | Shared public events across characters (prevents contradictory knowledge) + backend-only AI location on a point-and-line map |
 | Mini apps | Server-hosted HTML apps (weather/ledger/todo/anniversary/radio/balance), per-app scoped tickets, quota-limited KV/event storage, no app release needed |
 | Admin console | Characters, messages, groups, Moments, memory, settings, logs |
@@ -58,7 +58,7 @@ no GPU. The database is a single SQLite file.
 |---|---|---|---|
 | CPU | **1 core** | 2 cores | Single process + thread pool; most time is spent waiting on model APIs |
 | RAM | **1.5 GB** | 2 GB | ~1 GB measured with long-term chat; grows with the number of characters |
-| Disk | **5 GB** | 20 GB+ | Image ~250 MB; OS + Docker ~2 GB; chat media grows with use |
+| Disk | **5 GB** | 20 GB+ | Image ~310 MB (includes ffmpeg for voice transcription); OS + Docker ~2 GB; chat media grows with use |
 | Database | none (SQLite built in) | — | No separate MySQL / PostgreSQL |
 | Cache | none | — | In-memory cache + local file cache |
 | GPU | not needed | — | Every model is called over an API |
@@ -167,7 +167,10 @@ The client deliberately imitates WeChat's visuals and interaction patterns so us
 
 **Design choices**: one machine, one process, SQLite — simple enough to operate and replace.
 Every external dependency is swappable: models go through the unified `ai._call_model` routing layer,
-and storage uses local directories.
+and storage uses local directories. Voice transcription normalizes uploaded audio (e.g. the app's
+`.m4a`) to 16 kHz mono 16-bit PCM WAV with ffmpeg inside the container, sends at most 110 s chunks to
+DeepSeek `/v1/tools/asr`, and falls back to the previous multimodal transcription chain on any failure
+or unsupported/long audio.
 
 ---
 
@@ -489,7 +492,8 @@ sudo chown -R 10001:10001 /srv/stories/data
 Build and start:
 
 ```bash
-# The Dockerfile pins a base-image digest and installs only pinned Python versions.
+# The Dockerfile pins a base-image digest, installs pinned Python versions, and installs
+# imageio-ffmpeg (a static ffmpeg binary) to transcode app voice recordings to WAV for DeepSeek ASR.
 # Default pip index is official PyPI; build-arg lets you override it for a mirror:
 docker build -t stories-server .
 # docker build --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple -t stories-server .
@@ -666,6 +670,7 @@ A backup you never restore is not a backup. Do this quarterly:
 | Primary model key exhausted / rate-limited | Multi-key rotation with cooldown, automatic fallback to a backup model |
 | Embedding / rerank service down | Memory retrieval falls back to keyword matching; replies are not blocked |
 | TTS upstream failure | Content-hash cache is reused when possible; otherwise this message is text-only |
+| DeepSeek ASR unavailable / unsupported audio | ffmpeg normalizes locally; ASR failure or audio over 10 minutes falls back to the multimodal transcription model chain |
 | News fetch failure | News is skipped; chat is unaffected |
 | Object storage unavailable | Backup jobs fail, but the app keeps running (local volume is writable); monitor job exit codes yourself |
 
@@ -689,7 +694,7 @@ Only the files listed here are read; later files in the file list override earli
 | `ADMIN_TOKEN_SECRET` | Optional HMAC key for admin tokens; if unset, auto-generated as `data/admin_token_secret` with mode `600`. Changing it invalidates all admin tokens |
 | `STORIES_TICKET_SECRET` | Optional HMAC key for URL tickets; if unset, auto-generated as `data/ticket_secret` with mode `600`. Changing it invalidates all tickets |
 | `ANYSEARCH_API_KEY` | Optional Anysearch key; **env-only** — never echoed to the browser and never written to SQLite |
-| `DEEPSEEK_API_KEY` / `DEEPSEEK_API_KEYS` / `DEEPSEEK_BASES` / `DEEPSEEK_KEY_PIN` | DeepSeek official API keys and optional bases / per-character key pinning |
+| `DEEPSEEK_API_KEY` / `DEEPSEEK_API_KEYS` / `DEEPSEEK_BASES` / `DEEPSEEK_KEY_PIN` | DeepSeek official API keys and optional bases / per-character key pinning. Voice transcription only uses official `deepseek.com` bases (`/v1/tools/asr`); relay/custom bases are skipped and fall back to multimodal transcription |
 | `ARK_API_KEY` / `ARK_API_KEYS` | Volcengine Ark (Doubao) key(s) |
 | `DASHSCOPE_API_KEY` / `DASHSCOPE_HOST` | DashScope embeddings, rerank, judge models |
 | `MINIMAX_API_KEY` / `MINIMAX_GROUP_ID` | MiniMax TTS and video generation |
@@ -700,6 +705,7 @@ Only the files listed here are read; later files in the file list override earli
 | `STORIES_CORS_ORIGINS` | Optional comma-separated allowed origins; empty means CORS middleware is not installed |
 | `STORIES_ALLOW_NO_AUTH` | Local debugging only; explicit `1` disables App token checks. Never set in production |
 | `STORIES_MAIL_CONF` | Optional path to the mail notification config file (see below) |
+| `STORIES_FFMPEG` | Optional ffmpeg binary path override for voice transcription; the image already provides `/usr/local/bin/ffmpeg` |
 
 ---
 
@@ -759,6 +765,8 @@ CI runs eight offline scripts: `test_smoke.py`, `test_security.py`, `test_securi
 `test_security_hardening.py`, `test_memory.py`, `test_media.py`, `test_logging.py`, and
 `test_mailer.py`. Tests use temporary data directories and never touch production data.
 `test_media.py` is offline by default; set `RUN_MEDIA_API=1` to hit the real image/TTS APIs.
+It also covers speech-transcription chunking, DeepSeek `/v1/tools/asr` multipart requests,
+non-official base skipping, and fallback to the legacy multimodal transcription chain.
 `test_security_hardening.py` covers the fail-closed admin lock (including the administrator being
 rejected during a lock), scoped mini-app tickets, upload structure validation, voice lifecycle and
 deep-JSON handling.
@@ -817,6 +825,10 @@ page lists the same set.
 | [httpx](https://github.com/encode/httpx) | BSD-3-Clause | HTTP client (also used by tests) |
 | [opencc-python-reimplemented](https://github.com/yichen0831/opencc-python) | Apache-2.0 | Simplified/Traditional Chinese conversion (Python port of OpenCC) |
 
+The Docker image also installs `imageio-ffmpeg` (a Python wrapper that bundles a static FFmpeg
+binary) for voice transcription/transcoding; FFmpeg itself is LGPL/GPL depending on the enabled
+codecs in that build.
+
 ### Third-party services (not open source)
 
 The **code and models of these services are not in this repository**; they are called over APIs.
@@ -824,8 +836,8 @@ Using them means accepting their terms and paying their fees.
 
 | Service | Purpose |
 |---|---|
-| DeepSeek platform | Main chat models, web search API |
-| Volcengine Ark (Doubao) | Main chat, judging, vision, speech transcription |
+| DeepSeek platform | Main chat models, web search API, speech recognition (`/v1/tools/asr`) |
+| Volcengine Ark (Doubao) | Main chat, judging, vision, multimodal transcription fallback |
 | Alibaba Cloud DashScope | Text embeddings, rerank |
 | MiniMax | TTS, video generation |
 | anysearch (optional) | Fallback web-search channel |

@@ -36,8 +36,8 @@
 | 朋友圈 | 角色自动发圈、评论、回复评论、点赞 |
 | 主动联系 | 沉默一段时间后主动开口（决策模型判定时机与话题） |
 | 长期记忆 | 自动入库、向量 + 关键词混合检索、时间衰减、重排、主动回忆、遗忘曲线 |
-| 语音 | TTS 合成（8 种情绪 + 音色微调）、分段混发、配额控制、内容哈希缓存；用户上传语音会校验音频头、独立限速，未发送时删除临时文件 |
-| 媒体 | AI 出图 / 出视频、图片转述、视频理解、语音转写 |
+| 语音 | TTS 合成（8 种情绪 + 音色微调）、分段混发、配额控制、内容哈希缓存；用户上传语音会校验音频头、独立限速，未发送时删除临时文件；语音转文字走 DeepSeek ASR（`/v1/tools/asr`），服务端用 ffmpeg 规范化为 WAV，失败自动回退旧多模态转述链路 |
+| 媒体 | AI 出图 / 出视频、图片转述、视频理解、语音转写（DeepSeek ASR 优先，多模态回退） |
 | 世界 | 跨角色共享的公开事件（防止角色之间见闻矛盾）+ 后端点线世界位置状态 |
 | 小程序 | 服务端托管的 HTML 小应用（天气/记账/待办/纪念日/电台/余额），按 app 作用域票据，配额受限的 KV/事件存储，新增无需发版 |
 | 管理后台 | 角色、消息、群聊、朋友圈、记忆、设置与日志 |
@@ -55,7 +55,7 @@
 |---|---|---|---|
 | CPU | **1 核** | 2 核 | 单进程 + 线程池；大部分时间在等模型 API 返回 |
 | 内存 | **1.5 GB** | 2 GB | 长期聊天实测整机约 1 GB；角色越多占用越高，按角色数酌情增加 |
-| 磁盘 | **5 GB** | 20 GB 起 | 镜像约 250 MB，系统 + Docker 约 2 GB，聊天媒体随使用增长 |
+| 磁盘 | **5 GB** | 20 GB 起 | 镜像约 310 MB（含语音转码用 ffmpeg），系统 + Docker 约 2 GB，聊天媒体随使用增长 |
 | 数据库 | 无（内置 SQLite） | — | 不需要单独部署 MySQL / PostgreSQL |
 | 缓存 | 无 | — | 内存缓存 + 本地文件缓存 |
 | GPU | 不需要 | — | 所有模型都走 API |
@@ -157,7 +157,9 @@
 ```
 
 **设计取向**：单机、单进程、SQLite，够用且运维简单；所有外部依赖都可替换（模型走统一的
-`ai._call_model` 路由层，存储走本地目录）。
+`ai._call_model` 路由层，存储走本地目录）。语音转写先用容器内 ffmpeg 把上传音频（如 App 的
+`.m4a`）转成 16kHz 单声道 16-bit PCM WAV，按每块不超过 110 秒送 DeepSeek `/v1/tools/asr`；
+识别失败、格式不支持或超过 10 分钟时自动回退原多模态转述链路。
 
 ---
 
@@ -169,7 +171,7 @@ backend/                 后端
 ├── ai.py                模型调用与全部提示词：系统提示词、群聊、主动联系、记忆抽取、分段
 ├── db.py                SQLite 数据层（建表、角色/消息/群/朋友圈/设置/记忆）
 ├── memory_kb.py         长期记忆：入库判定、向量化、混合检索、时间衰减、遗忘
-├── media.py             TTS、出图、出视频、图片转述、视频理解、语音转写
+├── media.py             TTS、出图、出视频、图片转述、视频理解、语音转写（DeepSeek ASR 优先）
 ├── knowledge.py         知识库：切片、embedding、rerank、双层检索
 ├── world_graph.py       AI 位置功能（点线世界）：地点图、移动推进、行程判定
 ├── netguard.py          出站 SSRF 防护：公网 IP 校验、连接固定 IP、重定向复检、大小上限
@@ -431,7 +433,8 @@ sudo chown -R 10001:10001 /srv/stories/data
 构建并启动：
 
 ```bash
-# Dockerfile 固定基础镜像 digest，且只安装锁定版本的 Python 依赖；
+# Dockerfile 固定基础镜像 digest，安装锁定版本的 Python 依赖，
+# 并安装 imageio-ffmpeg（自带静态 ffmpeg，把 App 语音转成 WAV 供 DeepSeek ASR 识别）；
 # 默认使用官方 PyPI，可用 build-arg 切换镜像源：
 docker build -t stories-server .
 # docker build --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple -t stories-server .
@@ -606,6 +609,7 @@ docker run -d --name stories-server --restart unless-stopped \
 | 主模型 Key 额度用尽 / 限流 | 多 Key 轮换 + 冷却，自动切备用模型 |
 | 向量 / 重排服务不可用 | 记忆检索退回关键词匹配，不阻塞回复 |
 | TTS 上游失败 | 命中内容哈希缓存直接复用；未命中则本条不发语音，文字照常送达 |
+| DeepSeek ASR 不可用 / 音频不支持 | ffmpeg 在本地规范化；ASR 失败或音频超过 10 分钟时回退原多模态转述模型链路 |
 | 新闻源抓取失败 | 跳过新闻，不影响聊天 |
 | 对象存储不可用 | 备份任务失败，但业务不受影响（本地卷仍可写）；需自行监控任务退出码 |
 
@@ -629,7 +633,7 @@ docker run -d --name stories-server --restart unless-stopped \
 | `ADMIN_TOKEN_SECRET` | 可选的管理令牌 HMAC 密钥；未设置时自动生成到 `data/admin_token_secret`（`600`）。更换后所有已签发管理令牌立即失效 |
 | `STORIES_TICKET_SECRET` | 可选的 URL 票据 HMAC 密钥；未设置时自动生成到 `data/ticket_secret`（`600`）。更换后所有票据立即失效 |
 | `ANYSEARCH_API_KEY` | 可选的 Anysearch Key；**只走环境变量**，绝不回显到浏览器、绝不写入 SQLite |
-| `DEEPSEEK_API_KEY` / `DEEPSEEK_API_KEYS` / `DEEPSEEK_BASES` / `DEEPSEEK_KEY_PIN` | DeepSeek 官方 Key，可配置多 Key / 自定义 Base / 角色固定 Key |
+| `DEEPSEEK_API_KEY` / `DEEPSEEK_API_KEYS` / `DEEPSEEK_BASES` / `DEEPSEEK_KEY_PIN` | DeepSeek 官方 Key，可配置多 Key / 自定义 Base / 角色固定 Key。语音转写只使用官方 `deepseek.com` Base（`/v1/tools/asr`）；中转/自定义 Base 会跳过并回退多模态转述 |
 | `ARK_API_KEY` / `ARK_API_KEYS` | 火山方舟（豆包）Key |
 | `DASHSCOPE_API_KEY` / `DASHSCOPE_HOST` | 向量、重排、判定模型 |
 | `MINIMAX_API_KEY` / `MINIMAX_GROUP_ID` | 语音合成、视频生成 |
@@ -640,6 +644,7 @@ docker run -d --name stories-server --restart unless-stopped \
 | `STORIES_CORS_ORIGINS` | 可选的逗号分隔跨域来源白名单；留空则不挂载 CORS 中间件 |
 | `STORIES_ALLOW_NO_AUTH` | 仅本地调试用；显式设为 `1` 会关闭 App 令牌校验，**生产环境绝对不要设置** |
 | `STORIES_MAIL_CONF` | 可选的邮件通知配置文件路径（见下节） |
+| `STORIES_FFMPEG` | 可选的 ffmpeg 可执行文件路径覆盖（语音转码用；镜像内已自带 `/usr/local/bin/ffmpeg`） |
 
 ---
 
@@ -692,9 +697,10 @@ python test_voice_image.py    # 真实 TTS / 图片链路（需要外部真实�
 CI 运行 8 个离线脚本：`test_smoke.py`、`test_security.py`、`test_security_vulns.py`、
 `test_security_hardening.py`、`test_memory.py`、`test_media.py`、`test_logging.py`、
 `test_mailer.py`。测试使用临时数据目录，不会碰生产数据。`test_media.py` 默认不联网，
-需要真实出图/合成时设置 `RUN_MEDIA_API=1`。`test_security_hardening.py` 覆盖管理员
-fail-closed 锁（锁定期内管理员正确口令也被拒）、小程序作用域票据、上传结构校验、
-语音生命周期和深嵌套 JSON 处理。
+需要真实出图/合成时设置 `RUN_MEDIA_API=1`。`test_media.py` 还覆盖语音转写分块、
+DeepSeek `/v1/tools/asr` multipart 请求、非官方 Base 跳过和回退旧多模态转述链路。
+`test_security_hardening.py` 覆盖管理员 fail-closed 锁（锁定期内管理员正确口令也被拒）、
+小程序作用域票据、上传结构校验、语音生命周期和深嵌套 JSON 处理。
 
 ---
 
@@ -749,14 +755,17 @@ fail-closed 锁（锁定期内管理员正确口令也被拒）、小程序作�
 | [httpx](https://github.com/encode/httpx) | BSD-3-Clause | HTTP 客户端（测试也依赖） |
 | [opencc-python-reimplemented](https://github.com/yichen0831/opencc-python) | Apache-2.0 | 简繁转换（OpenCC 的 Python 实现） |
 
+镜像内还安装 `imageio-ffmpeg`（Python 封装，自带静态 FFmpeg 二进制）用于语音转码；
+FFmpeg 本身按其构建启用的编解码器适用 LGPL/GPL 许可证。
+
 ### 第三方服务（非开源，需自行申请）
 
 以下服务的**代码与模型不在本仓库内**，仅通过 API 调用；使用需遵守各自条款并自行承担费用。
 
 | 服务 | 用途 |
 |---|---|
-| DeepSeek 开放平台 | 主对话模型、联网搜索接口 |
-| 火山方舟（豆包） | 主对话、判定、视觉理解、语音转写 |
+| DeepSeek 开放平台 | 主对话模型、联网搜索接口、语音识别（`/v1/tools/asr`） |
+| 火山方舟（豆包） | 主对话、判定、视觉理解、多模态转述回退 |
 | 阿里云百炼 DashScope | 文本向量（embedding）、重排（rerank） |
 | MiniMax | 语音合成（TTS）、视频生成 |
 | anysearch（可选） | 联网搜索的备用通道 |
