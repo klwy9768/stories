@@ -58,7 +58,7 @@ no GPU. The database is a single SQLite file.
 |---|---|---|---|
 | CPU | **1 core** | 2 cores | Single process + thread pool; most time is spent waiting on model APIs |
 | RAM | **1.5 GB** | 2 GB | ~1 GB measured with long-term chat; grows with the number of characters |
-| Disk | **5 GB** | 20 GB+ | Image ~310 MB (includes ffmpeg for voice transcription); OS + Docker ~2 GB; chat media grows with use |
+| Disk | **5 GB** | 20 GB+ | Image ~290 MB (includes ffmpeg for voice transcription); OS + Docker ~2 GB; chat media grows with use |
 | Database | none (SQLite built in) | — | No separate MySQL / PostgreSQL |
 | Cache | none | — | In-memory cache + local file cache |
 | GPU | not needed | — | Every model is called over an API |
