@@ -1,7 +1,7 @@
 ﻿name: stories
 description: "Stories - 多角色聊天"
 publish_to: 'none'
-version: 1.0.60+62
+version: 1.0.64+66
 
 environment:
   sdk: ^3.13.2

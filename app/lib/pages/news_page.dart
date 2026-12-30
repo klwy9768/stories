@@ -383,25 +383,7 @@ class _NewsDetailPage extends StatelessWidget {
 
 /// 只允许打开公网 http/https；拦截 file/data/javascript/blob 等危险 scheme 与内网/环回地址。
 /// WebView 会跟随页面内跳转，因此导航回调里也要逐跳校验。
-bool _isSafeWebUrl(String raw) {
-  final u = Uri.tryParse(raw.trim());
-  if (u == null) return false;
-  final scheme = u.scheme.toLowerCase();
-  if (scheme != 'http' && scheme != 'https') return false;
-  final host = u.host.toLowerCase();
-  if (host.isEmpty) return false;
-  if (host == 'localhost' || host == '0.0.0.0' || host == '::1') return false;
-  final m = RegExp(r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$').firstMatch(host);
-  if (m != null) {
-    final a = int.parse(m.group(1)!);
-    final b = int.parse(m.group(2)!);
-    if (a == 10 || a == 127 || (a == 169 && b == 254) ||
-        (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31)) {
-      return false;
-    }
-  }
-  return true;
-}
+bool _isSafeWebUrl(String raw) => isSafeExternalWebUrl(raw);
 
 /// 原文页：内嵌 WebView 打开新闻原站（可返回上一页）
 class _NewsOriginalPage extends StatefulWidget {

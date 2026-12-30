@@ -13,6 +13,9 @@ const kWeChatLight = Color(0xFFEDEDED);
 const kWeChatGreen = Color(0xFF95EC69);
 const kWeChatTheme = Color(0xFF07C160);
 
+/// 全局路由观察者：聊天/群聊页被其它页面遮挡时暂停轮询，返回时立刻补同步
+final RouteObserver<PageRoute<dynamic>> routeObserver = RouteObserver<PageRoute<dynamic>>();
+
 /// 相对路径补全为完整 URL（/uploads/... → https://host/uploads/...?token=...）
 /// 优先使用短时效票据（urlTicket），拿不到时退回长期令牌。
 String fullUrl(String? u, {String? token}) {
@@ -23,6 +26,71 @@ String fullUrl(String? u, {String? token}) {
   if (tok.isEmpty) return '';
   final sep = u.contains('?') ? '&' : '?';
   return '$apiBase$u${sep}token=$tok';
+}
+
+/// 是否为 [baseUrl] 的同源 URL（scheme + host + port 完全一致）。
+/// 生产只允许 https；http 仅允许 base 本身是本机调试地址时使用。
+bool isSameOrigin(Uri? u, String baseUrl) {
+  if (u == null) return false;
+  final b = Uri.tryParse(baseUrl.trim());
+  if (b == null || b.host.isEmpty) return false;
+  final us = u.scheme.toLowerCase();
+  final bs = b.scheme.toLowerCase();
+  if (us != bs || (us != 'https' && us != 'http')) return false;
+  if (u.host.toLowerCase() != b.host.toLowerCase()) return false;
+  int portOf(Uri x) => x.hasPort ? x.port : (x.scheme.toLowerCase() == 'https' ? 443 : 80);
+  if (portOf(u) != portOf(b)) return false;
+  if (us == 'http') {
+    final h = b.host.toLowerCase();
+    if (h != 'localhost' && h != '127.0.0.1' && h != '10.0.2.2') return false;
+  }
+  return true;
+}
+
+/// 是否允许 WebView 打开的外部新闻 URL：仅 http/https 公网地址；
+/// 拦截内网/环回/链路本地/CGNAT、IPv6 ULA/映射地址、纯数字/十六进制等混淆 IP 与 *.local。
+bool isSafeExternalWebUrl(String raw) {
+  final u = Uri.tryParse(raw.trim());
+  if (u == null) return false;
+  final scheme = u.scheme.toLowerCase();
+  if (scheme != 'http' && scheme != 'https') return false;
+  final host = u.host.toLowerCase();
+  if (host.isEmpty) return false;
+  if (host == 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+    return false;
+  }
+  if (RegExp(r'^[0-9.]+$').hasMatch(host)) {
+    final addr = InternetAddress.tryParse(host);
+    if (addr == null || addr.type != InternetAddressType.IPv4) return false;
+    return _isPublicAddress(addr);
+  }
+  if (host.contains('0x') && RegExp(r'^[0-9a-fx.]+$').hasMatch(host)) return false;
+  final addr = InternetAddress.tryParse(host);
+  if (addr != null) return _isPublicAddress(addr);
+  // 单标签主机名通常是内网机器名，不允许打开
+  if (!host.contains('.')) return false;
+  return true;
+}
+
+bool _isPublicAddress(InternetAddress addr) {
+  if (addr.isLoopback || addr.isLinkLocal || addr.isMulticast) {
+    return false;
+  }
+  final b = addr.rawAddress;
+  if (addr.type == InternetAddressType.IPv4) {
+    if (b[0] == 0 || b[0] == 10 || b[0] == 127 || b[0] >= 224) return false;
+    if (b[0] == 169 && b[1] == 254) return false;
+    if (b[0] == 192 && b[1] == 168) return false;
+    if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return false;
+    if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return false;
+    return true;
+  }
+  // IPv6：fc00::/7 ULA、fec0::/10 site-local、::ffff:0:0/96 IPv4-mapped、::/96
+  if ((b[0] & 0xfe) == 0xfc) return false;
+  if (b[0] == 0xfe && (b[1] & 0xc0) == 0xc0) return false;
+  if (b.take(10).every((x) => x == 0) && b[10] == 0xff && b[11] == 0xff) return false;
+  if (b.take(12).every((x) => x == 0)) return false;
+  return true;
 }
 
 /// 时间标注剥离（服务端已做，这里兜底历史缓存）

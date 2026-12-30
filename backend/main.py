@@ -3171,6 +3171,10 @@ def app_log(data: AppLogIn):
             level = str(it.get("level") or "INFO").upper()
             tag = str(it.get("tag") or "app")[:24].replace("\r", " ").replace("\n", " ")
             msg = str(it.get("message") or "")[:2000].replace("\r", " ").replace("\n", " ")
+            # 旧版客户端曾把用户消息前 30 字和带票据 URL 写入日志：服务端兜底脱敏
+            if tag == "chat":
+                msg = re.sub(r"^(sent cid=\d+:).*$", r"\1 ***", msg)
+            msg = re.sub(r"([?&](?:token|ticket)=)[^&\s\"']+", r"\1***", msg)
             dev = str(it.get("device") or data.device or "")[:80].replace("\r", " ").replace("\n", " ")
             suffix = f" | {dev}" if dev else ""
             logger.log(f"[app:{tag}] {msg}{suffix}", level=level if level in ("ERROR", "WARNING", "DEBUG") else "INFO")

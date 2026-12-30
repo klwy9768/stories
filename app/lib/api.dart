@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'log.dart';
 import 'secrets.dart';
 
+const String kEnvApiBase = String.fromEnvironment('API_BASE');
 String apiBase = 'https://your-server.example.com';
 
 /// 旧版明文地址自动迁移到 HTTPS（2026-09 起全站 HTTPS）
@@ -25,9 +26,13 @@ double urlTicketExp = 0;
 class Api {
 
   static Future<void> loadBase() async {
-    const envBase = String.fromEnvironment('API_BASE');
-    if (envBase.isNotEmpty) {
-      apiBase = migrateBase(envBase);
+    if (kEnvApiBase.isNotEmpty) {
+      apiBase = migrateBase(kEnvApiBase);
+      // 持久化，供后台服务 isolate 与日志上报使用同一服务器地址
+      try {
+        final p = await SharedPreferences.getInstance();
+        await p.setString('api_base', apiBase);
+      } catch (_) {}
       await ensureUrlTicket();
       return;
     }

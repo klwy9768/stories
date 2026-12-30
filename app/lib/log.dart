@@ -14,9 +14,20 @@ import 'secrets.dart';
 class Log {
   static String baseUrl = 'https://your-server.example.com';
   static final List<Map<String, dynamic>> _buf = [];
-  static Timer? _timer;
+  static Timer? _flushTimer;
+  static Timer? _heartbeatTimer;
   static String _device = '';
   static bool enabled = true;
+
+  /// 防泄露兜底：即使某处误把带 token 的 URL 写入日志，也要先抹掉票据值
+  static String _redact(String s) {
+    try {
+      return s.replaceAllMapped(
+          RegExp(r'([?&]token=)[^&\s]+'), (m) => '${m.group(1)}***');
+    } catch (_) {
+      return s;
+    }
+  }
 
   static void init() {
     try {
@@ -24,9 +35,8 @@ class Log {
     } catch (_) {
       _device = 'unknown';
     }
-    _timer ??= Timer.periodic(const Duration(seconds: 8), (_) => flush());
-    // 心跳：每分钟上报一次存活，用于定位偶发崩溃发生的时间点
-    Timer.periodic(const Duration(seconds: 60), (_) {
+    // 心跳：每 5 分钟一次即可，避免频繁唤醒；写入后由非空缓冲触发一次合并上报
+    _heartbeatTimer ??= Timer.periodic(const Duration(minutes: 5), (_) {
       if (enabled) log('heartbeat', 'alive');
     });
     _loadPref();
@@ -41,9 +51,18 @@ class Log {
     } catch (_) {}
   }
 
+  static void _scheduleFlush() {
+    if (_flushTimer != null) return;
+    _flushTimer = Timer(const Duration(seconds: 8), () {
+      _flushTimer = null;
+      flush();
+    });
+  }
+
   static void log(String tag, String message, {String level = 'INFO'}) {
+    final safe = _redact(message);
     try {
-      debugPrint('[$level][$tag] $message');
+      debugPrint('[$level][$tag] $safe');
     } catch (_) {}
     if (!enabled) return;
     try {
@@ -51,10 +70,11 @@ class Log {
       _buf.add({
         'level': level,
         'tag': tag,
-        'message': message.length > 1800 ? message.substring(0, 1800) : message,
+        'message': safe.length > 1800 ? safe.substring(0, 1800) : safe,
         'ts': DateTime.now().millisecondsSinceEpoch / 1000.0,
         'device': _device,
       });
+      _scheduleFlush();
     } catch (_) {}
   }
 
@@ -64,6 +84,8 @@ class Log {
   }
 
   static Future<void> flush() async {
+    _flushTimer?.cancel();
+    _flushTimer = null;
     if (_buf.isEmpty) return;
     final batch = List<Map<String, dynamic>>.from(_buf);
     _buf.clear();

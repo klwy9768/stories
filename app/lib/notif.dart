@@ -9,6 +9,7 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'api.dart';
 import 'log.dart';
 import 'secrets.dart';
 import 'util.dart';
@@ -144,8 +145,12 @@ Future<void> stopBackgroundService() async {
 @pragma('vm:entry-point')
 void onServiceStart(ServiceInstance service) async {
   // 停止指令优先注册：无论后续初始化是否失败，用户关开关都能停掉服务
+  var stopped = false;
+  Timer? pollTimer;
   try {
     service.on('stopService').listen((_) {
+      stopped = true;
+      pollTimer?.cancel();
       service.stopSelf();
     });
   } catch (_) {}
@@ -170,7 +175,8 @@ void onServiceStart(ServiceInstance service) async {
   }
   // 后台 isolate 的日志也初始化并指向用户配置的服务器
   try {
-    Log.baseUrl = prefs.getString('api_base') ?? Log.baseUrl;
+    Log.baseUrl = prefs.getString('api_base') ??
+        (kEnvApiBase.isNotEmpty ? migrateBase(kEnvApiBase) : Log.baseUrl);
     Log.init();
   } catch (_) {}
   final plugin = FlutterLocalNotificationsPlugin();
@@ -183,17 +189,21 @@ void onServiceStart(ServiceInstance service) async {
   var polling = false;
   var firstPoll = true;
   var needJump = false; // 回后台后的第一次轮询：只推进游标，不补发前台期间的通知
-  Timer.periodic(const Duration(seconds: 15), (timer) async {
-    if (polling) return; // 防重入：上一轮未结束则跳过
+  var errorDelay = 0;
+  Future<void> pollOnce() async {
+    if (polling || stopped) return; // 防重入：上一轮未结束则跳过
     polling = true;
+    var nextDelay = 15;
     try {
       await prefs.reload(); // 跨 isolate 读取最新值（app_foreground/api_base 等）
-      final base = prefs.getString('api_base') ?? 'https://your-server.example.com';
+      final base = prefs.getString('api_base') ??
+          (kEnvApiBase.isNotEmpty ? migrateBase(kEnvApiBase) : apiBase);
       final fg = prefs.getBool('app_foreground') ?? true;
       if (fg) {
         // 前台：页面自身在轮询/刷新，后台服务不发请求（省电省流量）；
         // 回后台后第一次轮询会跳到最新游标，避免补发一堆旧通知
         needJump = true;
+        nextDelay = 15;
         return;
       }
       var since = prefs.getDouble('bg_since') ?? 0;
@@ -209,11 +219,12 @@ void onServiceStart(ServiceInstance service) async {
           .timeout(const Duration(seconds: 20));
       if (r.statusCode < 200 || r.statusCode >= 300) {
         Log.log('service', 'poll_all HTTP ${r.statusCode}');
-        return;
+        throw Exception('HTTP ${r.statusCode}');
       }
       final d = json.decode(utf8.decode(r.bodyBytes)) as Map<String, dynamic>;
       final list = (d['messages'] as List?) ?? [];
       final serverNow = (d['now'] as num?)?.toDouble() ?? DateTime.now().millisecondsSinceEpoch / 1000.0;
+      errorDelay = 0;
       // 从未有过游标：直接以服务器时间对齐，跳过历史积压
       if (noCursor) {
         await prefs.setDouble('bg_since', serverNow);
@@ -288,10 +299,18 @@ void onServiceStart(ServiceInstance service) async {
         Log.log('service', 'notified ${list.length} new messages');
       }
     } catch (e) {
+      errorDelay = errorDelay == 0 ? 30 : (errorDelay * 2).clamp(30, 300).toInt();
+      nextDelay = errorDelay;
       Log.error('service', 'poll_all failed: $e');
     } finally {
       polling = false;
+      Log.flush();
+      if (!stopped) {
+        pollTimer?.cancel();
+        pollTimer = Timer(Duration(seconds: nextDelay), pollOnce);
+      }
     }
-    Log.flush();
-  });
+  }
+
+  pollTimer = Timer(const Duration(seconds: 15), pollOnce);
 }

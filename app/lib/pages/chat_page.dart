@@ -27,7 +27,8 @@ class ChatPage extends StatefulWidget {
   State<ChatPage> createState() => _ChatPageState();
 }
 
-class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin {
+class _ChatPageState extends State<ChatPage>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver, RouteAware {
   final ScrollController _scroll = ScrollController();
   final TextEditingController _input = TextEditingController();
   final AudioPlayer _audio = AudioPlayer();
@@ -64,13 +65,58 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
   Timer? _draftTimer;
   int _unread = 0; // 用户上滑看历史时收到的新消息数（显示"n条新消息"角标）
   bool _nearBottom = true; // 是否在列表底部（reverse 列表 offset 0 = 底部）
+  bool _routeVisible = true;
+  PageRoute<dynamic>? _chatRoute;
+  Completer<void>? _wake;
 
   OverlayEntry? _menuEntry;
   late final AnimationController _waveCtrl;
 
+  void _wakePoll() {
+    final w = _wake;
+    _wake = null;
+    w?.complete();
+  }
+
+  Future<void> _waitActive() async {
+    while (mounted &&
+        (!_routeVisible || WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed)) {
+      _wake ??= Completer<void>();
+      await _wake!.future;
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final r = ModalRoute.of(context);
+    if (r is PageRoute<dynamic> && r != _chatRoute) {
+      if (_chatRoute != null) routeObserver.unsubscribe(this);
+      _chatRoute = r;
+      routeObserver.subscribe(this, r);
+    }
+  }
+
+  @override
+  void didPushNext() {
+    _routeVisible = false; // 被设置页/查看器等覆盖时暂停长轮询
+  }
+
+  @override
+  void didPopNext() {
+    _routeVisible = true;
+    _wakePoll();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _wakePoll();
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _waveCtrl = AnimationController(vsync: this, duration: const Duration(milliseconds: 900));
     _scroll.addListener(_onScroll);
     _audio.onPlayerComplete.listen((_) => _setPlaying(null));
@@ -95,6 +141,9 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
   void dispose() {
     _removeMenu();
     _draftTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    if (_chatRoute != null) routeObserver.unsubscribe(this);
+    _wakePoll();
     // 退出时把未发送的输入存为草稿（下次进入自动恢复）
     LocalDb.setDraft(widget.cid, _input.text);
     _waveCtrl.dispose();
@@ -145,8 +194,8 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
     await LocalDb.setLastRead(widget.cid, _lastId == 0 ? 0 : _lastId);
     _scrollBottom(instant: true);
     Log.log('chat', 'open chat cid=${widget.cid} name=$_name local=${_messages.length} lastId=$_lastId');
-    _sync();
-    _pollLoop();
+    await _sync();
+    if (mounted) unawaited(_pollLoop());
   }
 
   Future<void> _sync() async {
@@ -248,16 +297,18 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
 
   Future<void> _pollLoop() async {
     while (mounted) {
+      // 后台或被其它页面遮挡时挂起（不再每 2 秒空转唤醒），恢复后立即继续
+      await _waitActive();
+      if (!mounted) break;
       try {
-        // App 不在前台时暂停轮询（避免后台重复请求/误标已读），回前台后自动恢复
-        if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
-          await Future.delayed(const Duration(seconds: 2));
-          continue;
-        }
         final gen = _epoch;
         final r = await Api.chatMessages(widget.cid, _lastId, wait: true);
         if (!mounted) break;
         if (gen != _epoch) continue; // 期间发生过回溯/重置：丢弃这批过期响应，避免已删消息"复活"
+        if (!_routeVisible ||
+            WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+          continue; // 在途等待期间被遮挡/退后台：丢弃本次响应，恢复后用旧游标重新拉取
+        }
         final news = _extractNew((r['messages'] as List?) ?? []);
         if (news.isNotEmpty) {
           await LocalDb.insertMessages(widget.cid, news);
@@ -381,7 +432,7 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
         setState(() => _hasText = false);
         LocalDb.setDraft(widget.cid, ''); // 已发出：清掉草稿
       }
-      Log.log('chat', 'sent cid=${widget.cid}: ${text.substring(0, text.length > 30 ? 30 : text.length)}');
+      Log.log('chat', 'sent cid=${widget.cid}, chars=${text.length}');
     } catch (e, st) {
       Log.error('chat', '发送失败 cid=${widget.cid}: $e', st);
       if (mounted) {
@@ -584,13 +635,15 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
   Future<void> _playVoice(Map<String, dynamic> m) async {
     final url = m['media_url'];
     if (url == null || url == '') return;
-    final full = fullUrl('$url');
     try {
       if (_playingUrl == url) {
         await _audio.stop();
         _setPlaying(null);
         return;
       }
+      await Api.ensureUrlTicket();
+      final full = fullUrl('$url');
+      if (full.isEmpty) return;
       await _audio.stop();
       await _audio.play(UrlSource(full));
       _setPlaying(url as String);
@@ -600,9 +653,11 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
   Future<void> _playVideo(Map<String, dynamic> m) async {
     final url = m['media_url'];
     if (url == null || url == '') return;
+    await Api.ensureUrlTicket();
     final full = fullUrl('$url');
-    Log.log('video', 'play $full');
-    showVideoViewer(context, full);
+    if (full.isEmpty) return;
+    Log.log('video', 'play media cid=${widget.cid}');
+    if (mounted) showVideoViewer(context, full);
   }
 
   Future<void> _openSettings() async {

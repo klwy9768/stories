@@ -60,19 +60,29 @@ _fake_sk = "sk-" + "abcdefgh12345678"
 _fake_ak = "LTAI" + "5tABCDEFGH1234"
 logger.log("[test] 密钥 " + _fake_sk + " 不应落盘")
 logger.log("[test] AK " + _fake_ak + " 不应落盘")
+logger.log("[test] URL https://x.test/media/a.mp3?token=" + "a1b2c3d4e5f6" * 4 + "&x=1")
 joined = "\n".join(logger.read_logs(100))
 check("日志脱敏：sk- 令牌被打码", _fake_sk not in joined and "***" in joined)
 check("日志脱敏：LTAI AK 被打码", _fake_ak not in joined)
+check("日志脱敏：URL token 查询参数被打码",
+      "token=***&x=1" in joined and "a1b2c3d4e5f6" not in joined)
 
 print("\n[2] App 日志上报接口")
 r = c.post("/api/app_log", json={"logs": [
     {"level": "INFO", "tag": "lifecycle", "message": "app start", "device": "Android 16"},
     {"level": "ERROR", "tag": "poll", "message": "timeout error", "device": "Android 16"},
+    {"level": "INFO", "tag": "chat", "message": "sent cid=7: 私密聊天内容", "device": "Android 16"},
+    {"level": "INFO", "tag": "video", "message": "play https://x.test/media/a.mp4?token=" + "f" * 32, "device": "Android 16"},
 ]}).json()
-check("批量上报返回", r.get("ok") is True and r.get("count") == 2, str(r))
+check("批量上报返回", r.get("ok") is True and r.get("count") == 4, str(r))
 logs = logger.read_logs(100)
+joined = "\n".join(logs)
 check("App 日志落盘", any("[app:lifecycle]" in l and "app start" in l for l in logs))
 check("App 错误级别", any("ERROR" in l and "[app:poll]" in l for l in logs))
+check("旧版聊天内容日志被服务端脱敏",
+      "私密聊天内容" not in joined and "sent cid=7: ***" in joined)
+check("旧版带票据 URL 日志被服务端脱敏",
+      "f" * 32 not in joined and "token=***" in joined)
 r2 = c.get("/api/logs?lines=20", headers={"X-Admin-Token": main.ADMIN_TOKEN}).json()
 check("logs 接口读取（管理鉴权）", len(r2["logs"]) > 0)
 

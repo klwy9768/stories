@@ -24,7 +24,8 @@ class GroupChatPage extends StatefulWidget {
   State<GroupChatPage> createState() => _GroupChatPageState();
 }
 
-class _GroupChatPageState extends State<GroupChatPage> {
+class _GroupChatPageState extends State<GroupChatPage>
+    with WidgetsBindingObserver, RouteAware {
   final ScrollController _scroll = ScrollController();
   final TextEditingController _input = TextEditingController();
   final List<Map<String, dynamic>> _messages = [];
@@ -43,10 +44,60 @@ class _GroupChatPageState extends State<GroupChatPage> {
   Timer? _draftTimer;
   int _unread = 0; // 用户上滑看历史时收到的新消息数（显示"n条新消息"角标）
   bool _nearBottom = true; // 是否在列表底部（reverse 列表 offset 0 = 底部）
+  bool _routeVisible = true;
+  PageRoute<dynamic>? _groupRoute;
+
+  void _startTimer() {
+    _timer ??= Timer.periodic(const Duration(seconds: 3), (_) {
+      if (!mounted || !_routeVisible) return;
+      if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return;
+      _sync();
+    });
+  }
+
+  void _stopTimer() {
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final r = ModalRoute.of(context);
+    if (r is PageRoute<dynamic> && r != _groupRoute) {
+      if (_groupRoute != null) routeObserver.unsubscribe(this);
+      _groupRoute = r;
+      routeObserver.subscribe(this, r);
+    }
+  }
+
+  @override
+  void didPushNext() {
+    _routeVisible = false;
+    _stopTimer();
+  }
+
+  @override
+  void didPopNext() {
+    _routeVisible = true;
+    _startTimer();
+    _sync();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _startTimer();
+      if (_routeVisible) _sync();
+    } else if (state == AppLifecycleState.paused) {
+      _stopTimer();
+    }
+  }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _name = widget.name;
     _scroll.addListener(_onScroll);
     UserProfile.load().then((p) {
@@ -54,13 +105,15 @@ class _GroupChatPageState extends State<GroupChatPage> {
     });
     _load();
     _restoreDraft();
-    _timer = Timer.periodic(const Duration(seconds: 3), (_) => _sync());
+    _startTimer();
   }
 
   @override
   void dispose() {
     _removeMenu();
-    _timer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    if (_groupRoute != null) routeObserver.unsubscribe(this);
+    _stopTimer();
     _draftTimer?.cancel();
     // 退出时把未发送的输入存为草稿
     SharedPreferences.getInstance()

@@ -20,7 +20,10 @@ _SECRET_RE = re.compile(
 
 def _redact(msg: str) -> str:
     try:
-        return _SECRET_RE.sub("***", str(msg))
+        out = _SECRET_RE.sub("***", str(msg))
+        # URL 中的 token/ticket 查询参数（如媒体/小程序票据）一律打码
+        out = re.sub(r"([?&](?:token|ticket)=)[^&\s\"']+", r"\1***", out)
+        return out
     except Exception:
         return str(msg)
 

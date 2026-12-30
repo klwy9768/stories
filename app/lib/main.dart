@@ -166,6 +166,7 @@ class StoriesApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       navigatorKey: navKey,
+      navigatorObservers: [routeObserver],
       title: 'Stories',
       debugShowCheckedModeBanner: false,
       theme: weChatTheme(),
@@ -181,7 +182,7 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver, RouteAware {
   List<Map<String, dynamic>> _chars = [];
   Map<int, int> _unread = {};
   bool _loading = true;
@@ -196,15 +197,47 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Set<int> _manualUnread = {};
   Map<int, String> _groupDrafts = {};
   Timer? _fgTimer;
+  bool _routeVisible = true;
+  PageRoute<dynamic>? _homeRoute;
+  DateTime? _lastUpdateCheck;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final r = ModalRoute.of(context);
+    if (r is PageRoute<dynamic> && r != _homeRoute) {
+      if (_homeRoute != null) routeObserver.unsubscribe(this);
+      _homeRoute = r;
+      routeObserver.subscribe(this, r);
+    }
+  }
+
+  @override
+  void didPushNext() {
+    _routeVisible = false; // 被聊天/其它页面遮挡：暂停首页定时刷新
+  }
+
+  @override
+  void didPopNext() {
+    _routeVisible = true;
+  }
+
+  void _maybeCheckUpdate() {
+    final now = DateTime.now();
+    final last = _lastUpdateCheck;
+    if (last != null && now.difference(last) < const Duration(hours: 6)) return;
+    _lastUpdateCheck = now;
+    if (mounted) checkAppUpdate(context);
+  }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     tabRequest.addListener(_onTabRequest);
-    // 前台停在首页时轻量刷新（30 秒一次，仅微信 Tab 且前台；防止收不到新消息提示）
+    // 前台停在首页时轻量刷新（30 秒一次，仅微信 Tab、前台且未被其它页面遮挡）
     _fgTimer = Timer.periodic(const Duration(seconds: 30), (_) {
-      if (!mounted) return;
+      if (!mounted || !_routeVisible) return;
       Api.ensureUrlTicket(); // 票据临近过期才发请求续签（未过期是纯本地判断）
       if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return;
       if (_tab != 0) return;
@@ -236,14 +269,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _load();
       await _loadListPrefs();
       unawaited(cleanupTempCache()); // 清理旧缩略图/中间文件缓存
+      unawaited(cleanupOldUpdateFiles()); // 清理超过 12h 的更新安装包残留
       // 个人资料（“我”页头像/昵称，避免首次进入显示默认值）
       try {
         final p = await UserProfile.load();
         if (mounted) setState(() => _profile = p);
       } catch (_) {}
-      // 检查更新（有新版本弹窗提示）
+      // 检查更新（有新版本弹窗提示；前台恢复时也做 6 小时节流）
       if (!mounted) return;
-      checkAppUpdate(context);
+      _maybeCheckUpdate();
     });
   }
 
@@ -292,6 +326,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   @override
   void dispose() {
     _fgTimer?.cancel();
+    if (_homeRoute != null) routeObserver.unsubscribe(this);
     tabRequest.removeListener(_onTabRequest);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -311,8 +346,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         await startBackgroundServiceSafe();
       }
       if (!mounted) return;
-      _load();
-      checkAppUpdate(context);
+      if (_routeVisible) {
+        _load();
+        _maybeCheckUpdate();
+      }
     } else if (state == AppLifecycleState.paused) {
       await LocalDb.flush();
       await Log.flush();

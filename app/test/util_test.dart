@@ -32,6 +32,51 @@ void main() {
     });
   });
 
+  group('origin / external URL safety', () {
+    test('isSameOrigin requires exact scheme + host + port', () {
+      const base = 'https://example.test';
+      expect(isSameOrigin(Uri.parse('https://example.test/miniapps/a/index.html'), base), isTrue);
+      expect(isSameOrigin(Uri.parse('https://example.test:443/a'), base), isTrue);
+      expect(isSameOrigin(Uri.parse('https://example.test:8022/a'), base), isFalse);
+      expect(isSameOrigin(Uri.parse('http://example.test/a'), base), isFalse);
+      expect(isSameOrigin(Uri.parse('https://evil.test/a'), base), isFalse);
+      expect(isSameOrigin(null, base), isFalse);
+      expect(isSameOrigin(Uri.parse('http://10.0.2.2:8001/a'), 'http://10.0.2.2:8001'), isTrue);
+      expect(isSameOrigin(Uri.parse('http://10.0.2.2:8022/a'), 'http://10.0.2.2:8001'), isFalse);
+      expect(isSameOrigin(Uri.parse('http://example.com/a'), 'http://example.com'), isFalse);
+    });
+
+    test('isSafeExternalWebUrl blocks internal and obfuscated hosts', () {
+      expect(isSafeExternalWebUrl('https://example.com/news'), isTrue);
+      expect(isSafeExternalWebUrl('http://example.com/a?b=1'), isTrue);
+      expect(isSafeExternalWebUrl('https://8.8.8.8/'), isTrue);
+      expect(isSafeExternalWebUrl('https://[2606:4700:4700::1111]/'), isTrue);
+      for (final u in [
+        'file:///etc/passwd',
+        'javascript:alert(1)',
+        'data:text/html,hi',
+        'http://localhost/',
+        'http://127.0.0.1/',
+        'http://10.0.0.1/',
+        'http://192.168.1.1/',
+        'http://172.16.0.1/',
+        'http://169.254.169.254/',
+        'http://100.64.0.1/',
+        'http://0.0.0.0/',
+        'http://2130706433/',
+        'http://0x7f000001/',
+        'http://127.1/',
+        'http://[::1]/',
+        'http://[fc00::1]/',
+        'http://[::ffff:127.0.0.1]/',
+        'http://intranet/',
+        'http://printer.local/',
+      ]) {
+        expect(isSafeExternalWebUrl(u), isFalse, reason: u);
+      }
+    });
+  });
+
   group('cleanMetaTime', () {
     test('strips time annotations and orphan brackets', () {
       expect(cleanMetaTime(''), '');

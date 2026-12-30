@@ -163,16 +163,19 @@ class _FavoritesPageState extends State<FavoritesPage> {
     final client = http.Client();
     try {
       if (mounted) showToast(context, '正在下载…');
-      final req = http.Request('GET', Uri.parse(fullUrl('${m['url']}')));
-      final resp = await client.send(req);
+      await Api.ensureUrlTicket();
+      final signed = fullUrl('${m['url']}');
+      if (signed.isEmpty) throw Exception('missing ticket');
+      final req = http.Request('GET', Uri.parse(signed));
+      final resp = await client.send(req).timeout(const Duration(seconds: 30));
       if (resp.statusCode != 200) throw Exception('HTTP ${resp.statusCode}');
       final dir = await getTemporaryDirectory();
       final safe = 'fav_${m['id']}_${m['name']}'.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
       final f = File('${dir.path}/$safe');
-      // 流式写盘：大文件不再整块读进内存，避免 OOM
+      // 流式写盘：大文件不再整块读进内存，避免 OOM；30 秒无新数据视为超时
       final sink = f.openWrite();
       try {
-        await resp.stream.pipe(sink);
+        await resp.stream.timeout(const Duration(seconds: 30)).pipe(sink);
       } catch (_) {
         try {
           await sink.close();
@@ -206,15 +209,20 @@ class _FavoritesPageState extends State<FavoritesPage> {
     } catch (_) {}
   }
 
-  void _onTap(Map<String, dynamic> m) {
+  Future<void> _onTap(Map<String, dynamic> m) async {
+    if (mounted) await Api.ensureUrlTicket();
+    if (!mounted) return;
     final kind = '${m['kind']}';
     if (kind == 'image') {
-      showImageViewer(context, fullUrl('${m['url']}'));
+      final u = fullUrl('${m['url']}');
+      if (u.isNotEmpty) showImageViewer(context, u);
     } else if (kind == 'video') {
+      final u = fullUrl('${m['url']}');
+      if (u.isEmpty) return;
       Navigator.push(
           context,
           MaterialPageRoute(
-              builder: (_) => _FavVideoPage(url: fullUrl('${m['url']}'), title: '${m['name']}')));
+              builder: (_) => _FavVideoPage(url: u, title: '${m['name']}')));
     } else if (kind == 'audio') {
       _playAudio(m);
     } else {

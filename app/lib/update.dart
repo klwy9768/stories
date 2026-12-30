@@ -92,6 +92,19 @@ Future<void> checkAppUpdate(BuildContext context, {bool manual = false}) async {
   }
 }
 
+/// 清理上次更新遗留的安装包，避免长期占用存储（保留 12 小时内文件以免打断安装流程）
+Future<void> cleanupOldUpdateFiles() async {
+  try {
+    final dir = await getApplicationDocumentsDirectory();
+    final f = File('${dir.path}${Platform.pathSeparator}Stories_update.apk');
+    if (!await f.exists()) return;
+    final st = await f.stat();
+    if (DateTime.now().difference(st.modified) > const Duration(hours: 12)) {
+      await f.delete();
+    }
+  } catch (_) {}
+}
+
 Future<void> _downloadAndInstall(BuildContext context, Map<String, dynamic> info) async {
   final progress = ValueNotifier<double>(0);
   var dialogClosed = false;
@@ -112,7 +125,9 @@ Future<void> _downloadAndInstall(BuildContext context, Map<String, dynamic> info
   );
   http.Client? client;
   try {
+    await Api.ensureUrlTicket();
     final url = fullUrl('${info['apk'] ?? '/uploads/Stories.apk'}');
+    if (url.isEmpty) throw Exception('缺少下载票据');
     final dir = await getApplicationDocumentsDirectory();
     final f = File('${dir.path}${Platform.pathSeparator}Stories_update.apk');
     if (await f.exists()) {
@@ -121,14 +136,16 @@ Future<void> _downloadAndInstall(BuildContext context, Map<String, dynamic> info
       } catch (_) {}
     }
     client = http.Client();
-    final resp = await client.send(http.Request('GET', Uri.parse(url)));
+    final resp = await client
+        .send(http.Request('GET', Uri.parse(url)))
+        .timeout(const Duration(seconds: 30));
     if (resp.statusCode != 200) {
       throw Exception('HTTP ${resp.statusCode}');
     }
     final total = resp.contentLength ?? (info['size'] as num?)?.toInt() ?? 0;
     final sink = f.openWrite();
     var got = 0;
-    await for (final chunk in resp.stream) {
+    await for (final chunk in resp.stream.timeout(const Duration(seconds: 30))) {
       got += chunk.length;
       sink.add(chunk);
       if (total > 0) progress.value = (got / total).clamp(0.0, 1.0);
