@@ -23,7 +23,7 @@
 
 **一台 1 核 1.5 GB、5 GB 磁盘的服务器就能跑**：不需要 GPU、Redis、消息队列或向量数据库，数据库就是一个 SQLite 文件。
 
-**界面预览**：仓库不再附带预编译安装包（避免分发带令牌的 APK），请按下方步骤从源码构建；客户端源码不含任何令牌。
+**安装包**：仓库不附带预编译 APK（避免分发带令牌的安装包），请按下方步骤从源码构建；客户端源码不含任何令牌。
 
 ---
 
@@ -41,7 +41,7 @@
 | 世界 | 跨角色共享的公开事件（防止角色之间见闻矛盾）+ 后端点线世界位置状态 |
 | 小程序 | 服务端托管的 HTML 小应用（天气/记账/待办/纪念日/电台/余额），按 app 作用域票据，配额受限的 KV/事件存储，新增无需发版 |
 | 管理后台 | 角色、消息、群聊、朋友圈、记忆、设置与日志 |
-| 安全与数据保护 | 管理员登录 fail-closed（锁定期管理员也会被拒）、12h 作用域票据、上传结构与配额校验、请求体限制、SSRF 防护、CSP/XFO/nosniff、密钥只走环境变量 —— 详见[安全与数据保护](#安全与数据保护) |
+| 安全与数据保护 | 管理员登录 fail-closed（锁定期管理员也会被拒）、12h 作用域票据、上传结构与配额校验、请求体限制、SSRF 防护、CSP/XFO/nosniff、密钥不进源码/SQLite —— 详见[安全与数据保护](#安全与数据保护) |
 | 运维 | 每日 / 每周 / 每月三级备份、对象存储归档、恢复演练、上游故障降级 |
 
 ---
@@ -181,7 +181,7 @@ backend/                 后端
 ├── mini_weather.py      小程序后端：天气
 ├── parser.py            文本解析工具
 ├── logger.py            日志（文件 + 内存环形缓冲，密钥脱敏）
-├── secrets_cfg.py       密钥读取（环境变量 > 本地 JSON；API 设置密钥仅走环境变量）
+├── secrets_cfg.py       密钥读取（环境变量优先于本地 JSON 密钥文件）
 ├── admin/index.html     管理后台单页
 ├── miniapps/            生活小程序（HTML + JS，服务端托管）
 └── test_*.py            回归测试
@@ -338,7 +338,7 @@ App / 管理凭据
 
 - 角色在由 14 个地点组成的点线图上活动（`backend/world_graph.py`），位置用连续坐标记录（1 坐标单位 ≈ 1 分钟步行），状态存在 `char_position` 表，重启不丢。
 - **不在界面展示**：位置只作为后端状态，通过 `ai._world_context_text()` 注入聊天提示词（静止时“你现在在「家」”，移动中“正从「公园」前往「咖啡店」，已走 x 分钟，约 xx%”；半路改道会说明“刚在半路改了道”）。
-- **对话计划**：最后一条消息后空闲 `travel_idle_secs`（默认 300 秒）触发一次 LLM 判定；没有新对话时每 `travel_rejudge_secs`（默认 1800 秒）重判；移动中不判、有待执行计划不判；全局最多 2 个并发判定。
+- **对话计划**：最后一条消息后空闲 `travel_idle_secs`（默认 300 秒）触发一次 LLM 判定；没有新对话时每 `travel_rejudge_secs`（默认 1800 秒）重判；移动中不判、有待执行计划不判；全局最多 3 个并发判定。
 - **移动**：判定返回 `{go, to, after_min, reason}`；到点（或立即）按“直线抄近路 / 经图节点”两种走法取更短者出发；移动中来了新计划立即从当前位置改道；到达写入 `position_logs`。
 - **失败安全**：超时 / JSON 非法 / 地点不在列表 → 重试 3 次，仍失败不移动；支持中文地名，`家` 与旧称 `公寓` 都映射到 `apartment`。
 - **判定模型**：OpenAI 兼容 `/chat/completions`，默认 opencode zen go `deepseek-v4.1-flash`。环境变量：`WORLD_GRAPH_KEY`、`WORLD_GRAPH_BASE`（默认 `https://opencode.ai/zen/go/v1`）、`WORLD_GRAPH_MODEL`；也可用 `OPENCODE_GO_*` 兼容名。
@@ -358,17 +358,17 @@ App / 管理凭据
 - **这是为了数据安全刻意做的设计。** 它防止攻击者在触发锁之后继续高速猜测口令，并明确选择“宁可暂时拒绝管理员登录，也不能让聊天记录、长期记忆、角色数据、模型配置和 API 密钥面临泄露风险”。代价是滥用触发锁后会出现最多约 60 秒的管理员登录不可用窗口；请在锁到期后重试，不要继续发送错误口令。
 - 已经签发且未过期的管理令牌仍可使用到 **12 小时** TTL 到期，因此正在进行的后台操作不会被打断。
 - 请始终按下方示例放在 nginx 后面，用 `$remote_addr` 覆盖 `X-Forwarded-For`，绝不要把 `8001` 端口直接暴露公网。锁状态保存在单进程内存中（本项目使用单个 uvicorn 进程）。
-- 管理令牌使用 HMAC-SHA256 签名，有效期 **12 小时**，保存在 `sessionStorage`（关闭标签即清除，不用 `localStorage`），不会进入 URL/query；后台媒体链接改用 `/api/ticket` 签发的短时效票据。
+- 管理令牌使用 HMAC-SHA256 签名，有效期 **12 小时**，保存在 `sessionStorage`（关闭标签即清除，不用 `localStorage`），不会进入 URL/query；后台媒体链接改用 `/api/ticket` 签发的 12 小时票据。
 - `/admin/api/*` 在参数校验之前就强制校验 `X-Admin-Token`，匿名请求直接 401，无法探测参数结构。
 
 ### 其他安全默认项
 
-- **作用域票据**：12 小时通用媒体票据只能访问 `/media/`、`/uploads/`；每个小程序使用独立的 `mini:<app>` 票据，只能访问自身白名单 KV/事件及只读 `chars/weather`；余额使用 `scope=balance`。普通 `/api/*` 只接受请求头凭据，不接受 query token（旧版 App 的媒体 URL 仍兼容 query `APP_TOKEN`）。
+- **作用域票据**：12 小时通用媒体票据只能访问 `/media/`、`/uploads/`；每个小程序使用独立的 `mini:<app>` 票据，只能访问自身白名单 KV/事件及只读 `chars/weather`；余额使用 `scope=balance`。普通 `/api/*` 只接受请求头凭据，不接受 query token；`/api/mini/*` 为兼容旧链接/旧 SDK 仍接受 query 里的作用域票据（当前 SDK 会改放到请求头），`/media/` 与 `/uploads/` 为直接 URL 接受 query 凭据（旧版 App 的媒体 URL 仍兼容 query `APP_TOKEN`）。
 - **上传防护**：图片同时校验魔数与文件结构（PNG 块/CRC、JPEG SOF/SOS/EOI、GIF/WEBP/BMP/HEIC）；音频/视频校验容器头；上传按 1MB 分块流式写入并设置硬上限；用户语音上传有独立配额（每角色 12 次/分钟、300 次/天），未建立消息引用的临时文件立即删除；非内联媒体强制 `Content-Disposition: attachment` + `application/octet-stream`。
 - **请求限制**：解析前中间件预检请求体（`/admin/login` 16 KB、`/api/mini/*` 512 KB、普通 JSON 2 MB、multipart 105 MB），口令长度 ≤ 1024；KV 嵌套深度 ≤ 10 并有行数/字节配额；事件按内容+时间窗口去重并有 5000 行硬上限。
 - **安全响应头**：CSP（`frame-ancestors 'self'`、`connect-src 'self'` 等）、`X-Frame-Options: SAMEORIGIN`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Permissions-Policy`，后台页面加 `Cache-Control: no-store`；nginx 设置 `server_tokens off`。
 - **SSRF 防护（`backend/netguard.py`）**：仅允许 `http/https` 且必须解析到公网 IP（拒绝环回、私网、CGNAT、链路本地、IPv4-mapped 私网、保留/组播等）；重定向每一跳重新校验；TCP 连接固定到校验过的 IP（HTTPS 仍按原域名做 SNI 与证书校验）；禁用环境代理；所有抓取响应都有字节上限。
-- **密钥管理**：所有 API Key 只从环境变量或权限 `600` 的密钥文件读取；Anysearch 搜索密钥仅走环境变量，绝不回显到浏览器、绝不写入 SQLite；`search_api_key`、`volc_ak/sk`、`aliyun_ak/sk` 在管理接口中只返回掩码/是否已配置，写入时直接丢弃。日志对常见密钥形态脱敏。`secrets.env`、密钥文件和 `data/` 均被 git 与 Docker 构建排除。
+- **密钥管理**：所有 API Key 只从环境变量或本地密钥文件（建议 `chmod 600`）读取；Anysearch 搜索密钥与云 AK/SK 绝不回显到浏览器、绝不写入 SQLite（`search_api_key`、`volc_ak/sk`、`aliyun_ak/sk` 在管理接口中只返回是否已配置/掩码，写入时直接丢弃）。日志对常见密钥形态脱敏。`secrets.env`、密钥文件和 `data/` 均被 git 与 Docker 构建排除。
 - **运行隔离**：Docker 镜像以非 root **UID/GID 10001** 运行，不包含测试或探针文件，基础镜像固定 digest，所有持久化数据放在明确挂载的数据卷中。回归测试见 [开发与测试](#开发与测试) 与 `backend/test_security*.py`。
 
 ---
@@ -393,18 +393,21 @@ cd stories
 创建 `secrets.env`（**不要提交到 git**）：
 
 ```ini
-STORIES_APP_TOKEN=<openssl rand -hex 16 生成>
+# 用 openssl rand -hex 16 生成后填入
+STORIES_APP_TOKEN=<生成的访问令牌>
+# 未配置时启动会生成随机口令并打印在日志中
 ADMIN_PASSWORD=<足够强的管理员口令>
-DEEPSEEK_API_KEYS=<你的 Key>
+DEEPSEEK_API_KEY=<你的 Key>
+# 可选：多个 Key 用英文逗号分隔（DEEPSEEK_API_KEYS=key1,key2）
 ARK_API_KEY=<你的 Key>
 DASHSCOPE_API_KEY=<你的 Key>
 MINIMAX_API_KEY=<你的 Key>
 MINIMAX_GROUP_ID=<你的 GroupId>
 # 可选：不设置时首次启动自动生成并保存为 0600 密钥文件；
 # 轮换它们会使所有管理令牌 / 票据立即失效
-# ADMIN_TOKEN_SECRET=<openssl rand -hex 32>
-# STORIES_TICKET_SECRET=<openssl rand -hex 32>
-# 可选搜索 Key：只从环境变量读取，不回显、不写入 SQLite
+# ADMIN_TOKEN_SECRET=<生成的密钥>
+# STORIES_TICKET_SECRET=<生成的密钥>
+# 可选搜索 Key：只从环境变量/密钥文件读取，不回显、不写入 SQLite
 # ANYSEARCH_API_KEY=<你的 Key>
 # 可选：AI 位置功能（点线世界）行程判定模型，默认 opencode zen go deepseek-v4.1-flash
 # WORLD_GRAPH_KEY=<你的 Key>
@@ -415,7 +418,8 @@ MINIMAX_GROUP_ID=<你的 GroupId>
 生成随机令牌并保护密钥文件：
 
 ```bash
-openssl rand -hex 16
+openssl rand -hex 16   # 用作 STORIES_APP_TOKEN
+openssl rand -hex 32   # 用作 ADMIN_TOKEN_SECRET / STORIES_TICKET_SECRET
 chmod 600 secrets.env
 ```
 
@@ -576,7 +580,7 @@ docker run -d --name stories-server --restart unless-stopped \
 | 启动即校验 | 未配置 `STORIES_APP_TOKEN` 直接拒绝启动，不会以「零鉴权」状态裸奔 |
 | 管理员登录 fail-closed | 单 IP（5 次/60 秒）与全局（20 次/60 秒）锁生效时，**所有人包括输入正确口令的管理员都被拒绝**，直到 60 秒锁到期；这是为了数据安全刻意选择的策略 |
 | 作用域凭据 | 12h 媒体票据只能访问 `/media/`、`/uploads/`；每个小程序单独申请 `mini:<app>` 票据；管理令牌 12h 存 `sessionStorage`，不进 URL |
-| 密钥保护 | `secrets.env` 只用于 `--env-file`；令牌密钥自动生成且权限 `600`；`ANYSEARCH_API_KEY`、云 AK/SK 只走环境变量，不回显不落库 |
+| 密钥保护 | `secrets.env` 只用于 `--env-file`；令牌密钥自动生成且权限 `600`；`ANYSEARCH_API_KEY`、云 AK/SK 只从环境变量/密钥文件读取，不回显不落库 |
 | 表结构迁移 | 启动时按需 `ALTER TABLE` / 建表，老库可直接升级，无需手工改表 |
 | 票据 / 管理密钥 | 自动生成并落盘（`data/ticket_secret`、`data/admin_token_secret`，权限 `600`），重启不失效、不写进源码；轮换即吊销旧票据/令牌 |
 
@@ -623,24 +627,25 @@ docker run -d --name stories-server --restart unless-stopped \
 
 ## 配置
 
-密钥读取优先级：**环境变量 > `<data>/secrets.json` > `backend/secrets.local.json` > `~/.stories_secrets.json`**。
-只读取这里列出的文件，文件列表中靠后的文件覆盖靠前的；环境变量始终优先。
+密钥读取优先级（高到低）：**环境变量 > `<data>/secrets.json` > `backend/secrets.local.json` > `~/.stories_secrets.json`**。
+JSON 文件按 `~/.stories_secrets.json` → `backend/secrets.local.json` → `<data>/secrets.json` 的顺序加载，后加载覆盖先加载；环境变量始终优先。
 
 | 变量 | 说明 |
 |---|---|
 | `STORIES_APP_TOKEN` | App 访问令牌（**必填**；未配置时服务拒绝启动，除非仅本地调试显式设置 `STORIES_ALLOW_NO_AUTH=1`） |
-| `ADMIN_PASSWORD` | 管理后台登录口令 |
+| `ADMIN_PASSWORD` | 管理后台登录口令；未配置时启动会生成随机口令并打印在日志中（生产环境请显式设置） |
 | `ADMIN_TOKEN_SECRET` | 可选的管理令牌 HMAC 密钥；未设置时自动生成到 `data/admin_token_secret`（`600`）。更换后所有已签发管理令牌立即失效 |
 | `STORIES_TICKET_SECRET` | 可选的 URL 票据 HMAC 密钥；未设置时自动生成到 `data/ticket_secret`（`600`）。更换后所有票据立即失效 |
-| `ANYSEARCH_API_KEY` | 可选的 Anysearch Key；**只走环境变量**，绝不回显到浏览器、绝不写入 SQLite |
-| `DEEPSEEK_API_KEY` / `DEEPSEEK_API_KEYS` / `DEEPSEEK_BASES` / `DEEPSEEK_KEY_PIN` | DeepSeek 官方 Key，可配置多 Key / 自定义 Base / 角色固定 Key。语音转写只使用官方 `deepseek.com` Base（`/v1/tools/asr`）；中转/自定义 Base 会跳过并回退多模态转述 |
+| `ANYSEARCH_API_KEY` | 可选的 Anysearch Key；只从环境变量/密钥文件读取，不写入 SQLite、不回显到浏览器 |
+| `DEEPSEEK_API_KEY` / `DEEPSEEK_API_KEYS` / `DEEPSEEK_BASES` / `DEEPSEEK_KEY_PIN` | DeepSeek 官方 Key（单 Key 或逗号分隔多 Key）、可选 Base、角色固定 Key。语音转写只使用官方 `deepseek.com` Base（`/v1/tools/asr`）；中转/自定义 Base 会跳过并回退多模态转述 |
 | `ARK_API_KEY` / `ARK_API_KEYS` | 火山方舟（豆包）Key |
-| `DASHSCOPE_API_KEY` / `DASHSCOPE_HOST` | 向量、重排、判定模型 |
+| `DASHSCOPE_API_KEY` / `DASHSCOPE_HOST` | 向量、重排、SystemOne 轻量判定兜底 |
 | `MINIMAX_API_KEY` / `MINIMAX_GROUP_ID` | 语音合成、视频生成 |
 | `XAI_API_KEY` / `XAI_PROXY` | 可选 xAI 模型（需要 SOCKS5 代理） |
-| `VOLC_AK` / `VOLC_SK`、`ALIYUN_AK` / `ALIYUN_SK` | 可选余额查询凭据；只走环境变量，在管理接口中掩码显示 |
+| `VOLC_AK` / `VOLC_SK`、`ALIYUN_AK` / `ALIYUN_SK` | 可选余额查询凭据；只从环境变量/密钥文件读取，在管理接口中掩码显示 |
 | `WORLD_GRAPH_KEY` / `WORLD_GRAPH_BASE` / `WORLD_GRAPH_MODEL` | 可选 AI 位置判定模型（也兼容 `OPENCODE_GO_KEY` / `OPENCODE_GO_BASE` / `OPENCODE_GO_MODEL`） |
 | `STORIES_DATA_DIR` | 数据目录（镜像内默认 `/app/data`） |
+| `STORIES_DB_PATH` | 可选的 SQLite 数据库路径覆盖（默认 `<STORIES_DATA_DIR>/stories.db`） |
 | `STORIES_CORS_ORIGINS` | 可选的逗号分隔跨域来源白名单；留空则不挂载 CORS 中间件 |
 | `STORIES_ALLOW_NO_AUTH` | 仅本地调试用；显式设为 `1` 会关闭 App 令牌校验，**生产环境绝对不要设置** |
 | `STORIES_MAIL_CONF` | 可选的邮件通知配置文件路径（见下节） |
@@ -706,7 +711,7 @@ DeepSeek `/v1/tools/asr` multipart 请求、非官方 Base 跳过和回退旧多
 
 ## 开源组件与致谢
 
-本项目建立在以下开源项目之上，在此致谢。App 内「设置 → 开源许可」页面也列有同一份清单。
+本项目建立在以下开源项目之上，在此致谢。App 内「设置 → 开源许可」页面也列有主要运行时组件。
 
 ### 客户端（Flutter / Dart）
 
@@ -766,7 +771,7 @@ FFmpeg 本身按其构建启用的编解码器适用 LGPL/GPL 许可证。
 |---|---|
 | DeepSeek 开放平台 | 主对话模型、联网搜索接口、语音识别（`/v1/tools/asr`） |
 | 火山方舟（豆包） | 主对话、判定、视觉理解、多模态转述回退 |
-| 阿里云百炼 DashScope | 文本向量（embedding）、重排（rerank） |
+| 阿里云百炼 DashScope | 文本向量（embedding）、重排（rerank）、SystemOne 判定兜底 |
 | MiniMax | 语音合成（TTS）、视频生成 |
 | anysearch（可选） | 联网搜索的备用通道 |
 | 阿里云短信 / 余额接口（可选） | 小程序余额查询 |
@@ -785,7 +790,7 @@ FFmpeg 本身按其构建启用的编解码器适用 LGPL/GPL 许可证。
 
 - 单机单进程，不支持多实例横向扩展（SQLite + 进程内队列）
 - 管理后台是共享口令，不是多用户体系；登录采用 **fail-closed**：单 IP 60 秒内失败 5 次或全局 20 次后，即使管理员输入正确口令也会被拒绝直到 60 秒锁到期——这是为了数据安全刻意选择的策略（详见[安全与数据保护](#安全与数据保护)）
-- 自带的不含 TLS：请在前面放 nginx/Caddy
+- 本项目本身不含 TLS：请在前面放 nginx/Caddy
 - 模型供应商需自行申请 Key，费用自负
 - 本项目不附带任何角色人设或素材，需自行创建
 
@@ -802,7 +807,7 @@ FFmpeg 本身按其构建启用的编解码器适用 LGPL/GPL 许可证。
 | 单机单进程 | SQLite + 进程内队列，无法水平扩展；多实例会争抢同一个数据库文件 |
 | 无多租户隔离 | 所有角色、消息、记忆都在同一份数据里，没有「用户」概念，无法按租户隔离数据 |
 | 单一管理员口令 | 管理后台是共享口令，不是账号体系，无法分配给不同运营者 |
-| 无计费与配额 | 没有订阅、额度、账单、限流体系，模型费用由部署者统一承担 |
+| 无计费与配额 | 没有计费、订阅、账单或按用户的配额/限流体系，模型费用由部署者统一承担 |
 | 无审计与合规能力 | 没有操作审计、内容留存策略、实名体系 |
 
 如果要做多用户商用，需要自行改造：更换数据库（PostgreSQL / MySQL）、引入独立消息队列、

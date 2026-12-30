@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/klwy9768/stories/actions/workflows/ci.yml/badge.svg)](https://github.com/klwy9768/stories/actions/workflows/ci.yml)
 
-**English** | [简体中文](README.zh-CN.md)
+**English** | [Chinese (Simplified)](README.zh-CN.md)
 
 A **self-hosted multi-persona AI chat app**: Flutter client + FastAPI backend.
 
@@ -22,11 +22,11 @@ must comply with local laws; all consequences of modification and use are borne 
 Moments, mini apps, emoji panel, WeChat green, and more. See
 [UI & Interaction](#ui--interaction-wechat-inspired). This project is **not affiliated with Tencent or WeChat** in any way.
 
-**Author**: 刘晨宇 · [github.com/klwy9768/stories](https://github.com/klwy9768/stories)
+**Author**: Liu Chenyu · [github.com/klwy9768/stories](https://github.com/klwy9768/stories)
 
 **Runs on a single 1-core / 1.5 GB server with 5 GB of disk** — no GPU, Redis, message queue, or vector database. The database is one SQLite file.
 
-**Preview build**: an Android pre-release is not distributed in this repository; build from source with the steps below (the client ships no bundled token).
+**Prebuilt APK**: no prebuilt Android APK is distributed in this repository (to avoid shipping a token inside an APK); build from source with the steps below (the client ships no bundled token).
 
 ---
 
@@ -44,7 +44,7 @@ Moments, mini apps, emoji panel, WeChat green, and more. See
 | World state | Shared public events across characters (prevents contradictory knowledge) + backend-only AI location on a point-and-line map |
 | Mini apps | Server-hosted HTML apps (weather/ledger/todo/anniversary/radio/balance), per-app scoped tickets, quota-limited KV/event storage, no app release needed |
 | Admin console | Characters, messages, groups, Moments, memory, settings, logs |
-| Security & data safety | Fail-closed admin login lock (administrators locked out too), 12h scoped tickets, upload structure/quota checks, request size limits, SSRF guard, CSP/XFO/nosniff, env-only secrets — [details](#security--data-protection) |
+| Security & data safety | Fail-closed admin login lock (administrators locked out too), 12h scoped tickets, upload structure/quota checks, request size limits, SSRF guard, CSP/XFO/nosniff, secrets never stored in source/SQLite — [details](#security--data-protection) |
 | Operations | Daily/weekly/monthly backups, object-storage archive, restore drills, upstream failure degradation |
 
 ---
@@ -125,7 +125,7 @@ The client deliberately imitates WeChat's visuals and interaction patterns so us
 - This project is **not** an official Tencent or WeChat product and has **no affiliation** with Tencent;
 - No proprietary WeChat assets are used: icons are drawn in code (`app/lib/wechat_icons.dart`),
   images come from the open-source packages below or from the operator;
-- "WeChat" and "微信" are trademarks of Tencent; they appear here only to describe the **design reference**;
+- "WeChat" is a trademark of Tencent; it appears here only to describe the **design reference**;
 - The app presents itself as **Stories** (launcher label, title bar, first tab is "Chat"), never as "WeChat";
 - The imitation covers interaction habits and layout only, not WeChat's protocols, account system,
   or any closed-source implementation.
@@ -192,7 +192,7 @@ backend/                 Backend
 ├── mini_weather.py      Mini-app backend: weather
 ├── parser.py            Text parsing helpers
 ├── logger.py            Logging (file + in-memory ring buffer, secret redaction)
-├── secrets_cfg.py       Secret loading (env vars > local JSON, env-only for API settings)
+├── secrets_cfg.py       Secret loading (env vars override local JSON secret files)
 ├── admin/index.html     Admin console (single page)
 ├── miniapps/            Mini apps (HTML + JS, server-hosted)
 └── test_*.py            Regression tests
@@ -361,10 +361,10 @@ Minimal example using a built-in allow-listed pair:
 ## AI location (fold world)
 
 - Each character lives on a 14-node point-and-line map (`backend/world_graph.py`). Position is a continuous coordinate (1 unit ≈ 1 minute of walking) stored in `char_position`; it survives restarts.
-- **Backend-only state**: the position is never shown in the UI. `ai._world_context_text()` injects it into the chat prompt (idle: “你现在在「家」”; moving: route + elapsed + ETA; reroutes mention it).
-- **Plans**: after the last message, an idle gap of `travel_idle_secs` (default 300s) triggers one LLM decision; without new messages it re-decides every `travel_rejudge_secs` (default 1800s). No judging while moving or while a plan is pending; at most 2 concurrent decisions.
+- **Backend-only state**: the position is never shown in the UI. `ai._world_context_text()` injects it into the chat prompt (idle: tells the character where it currently is, e.g. at home; moving: route + elapsed + ETA; reroutes mention it).
+- **Plans**: after the last message, an idle gap of `travel_idle_secs` (default 300s) triggers one LLM decision; without new messages it re-decides every `travel_rejudge_secs` (default 1800s). No judging while moving or while a plan is pending; at most 3 concurrent decisions.
 - **Movement**: the judge returns `{go, to, after_min, reason}`. At the planned time (or immediately) the shorter of “straight shortcut” and “walk the graph” is used; a new plan while moving reroutes from the current point; arrival is recorded in `position_logs`.
-- **Failure-safe**: timeout / invalid JSON / unknown destination → up to 3 retries, then stay put. Chinese place names are accepted; both `家` and the legacy name `公寓` map to `apartment`.
+- **Failure-safe**: timeout / invalid JSON / unknown destination → up to 3 retries, then stay put. Chinese place names are accepted; the Chinese names for home and the legacy apartment name both map to `apartment`.
 - **Judge model**: any OpenAI-compatible `/chat/completions`; defaults to opencode zen go `deepseek-v4.1-flash`. Env: `WORLD_GRAPH_KEY`, `WORLD_GRAPH_BASE` (default `https://opencode.ai/zen/go/v1`), `WORLD_GRAPH_MODEL` (`OPENCODE_GO_*` also accepted).
 - **Admin APIs** (require `X-Admin-Token`): `GET /api/position?cid=`, `GET /api/position/logs?cid=&limit=`, `POST /api/position/plan`, `POST /api/position/judge`.
 - Regression tests: `backend/test_world_graph.py` (offline).
@@ -394,15 +394,17 @@ credential exposure.
   expose port `8001` publicly. Lock state is in-process (this project runs a single uvicorn process).
 - Admin tokens are HMAC-SHA256 signed, valid for **12 hours**, kept in `sessionStorage` (not
   `localStorage`, cleared when the tab closes), never placed in URLs or query strings; media URLs use
-  short-lived tickets from `/api/ticket`.
-- Admin APIs require the `X-Admin-Token` header; unauthenticated requests receive `401` **before**
-  request validation, so anonymous callers cannot probe parameter schemas.
+  12-hour tickets from `/api/ticket`.
+- `/admin/api/*` endpoints require the `X-Admin-Token` header; unauthenticated requests receive `401`
+  **before** request validation, so anonymous callers cannot probe parameter schemas.
 
 ### Other security defaults
 
 - **Scoped tickets**: generic 12 h media tickets only access `/media/` and `/uploads/`; each mini app
   gets a `mini:<app>` ticket limited to its own allow-listed KV/events and read-only `chars/weather`;
-  balance uses `scope=balance`. Normal `/api/*` endpoints accept only request headers, never query tokens
+  balance uses `scope=balance`. Normal `/api/*` endpoints accept only request headers, never query tokens;
+  `/api/mini/*` also accepts a scoped mini ticket via query for legacy links/SDK compatibility (the
+  bundled SDK moves it into a header), and media/uploads accept query tokens for direct URLs
   (legacy query `APP_TOKEN` remains accepted only for media/old client compatibility).
 - **Upload protection**: images are validated by magic bytes **and file structure** (PNG chunk/CRC,
   JPEG SOF/SOS/EOI, GIF/WEBP/BMP/HEIC); audio/video uploads validate container headers; uploads are
@@ -420,10 +422,11 @@ credential exposure.
   private, CGNAT, link-local, IPv4-mapped private, reserved/multicast), redirects revalidated at every
   hop, TCP connection pinned to the validated IP (SNI/certificate validation still uses the original
   hostname), proxy environment variables disabled, and response byte caps on all fetched media.
-- **Secrets and keys**: API keys come only from environment variables or `0600` files; the Anysearch
-  search key is env-only and is never echoed to the browser or stored in SQLite; `search_api_key`,
-  `volc_ak/sk`, `aliyun_ak/sk` are masked in the admin API and stripped on write. Logs redact common
-  secret patterns. `secrets.env`, token secrets, and `data/` are excluded from git and Docker images.
+- **Secrets and keys**: API keys come only from environment variables or local secret JSON files
+  (keep them `chmod 600`); the Anysearch key and cloud AK/SK are never echoed to the browser or stored
+  in SQLite (`search_api_key`, `volc_ak/sk`, `aliyun_ak/sk` are masked in the admin API and stripped
+  on write). Logs redact common secret patterns. `secrets.env`, token secrets, and `data/` are excluded
+  from git and Docker images.
 - **Runtime isolation**: the Docker image runs as non-root **UID/GID 10001**, contains no tests or probe
   files, uses a pinned base-image digest, and keeps all persistent data on an explicit data volume.
   See [Security testing](#development--tests) and `backend/test_security*.py` for regression coverage.
@@ -450,18 +453,21 @@ cd stories
 Create `secrets.env` (**never commit it**):
 
 ```ini
-STORIES_APP_TOKEN=<openssl rand -hex 16>
+# Generate STORIES_APP_TOKEN with: openssl rand -hex 16
+STORIES_APP_TOKEN=<generated token>
+# If unset, a random password is generated at startup and printed to the log
 ADMIN_PASSWORD=<strong admin password>
-DEEPSEEK_API_KEYS=<your key>
+DEEPSEEK_API_KEY=<your key>
+# Optional: multiple keys separated by commas (DEEPSEEK_API_KEYS=key1,key2)
 ARK_API_KEY=<your key>
 DASHSCOPE_API_KEY=<your key>
 MINIMAX_API_KEY=<your key>
 MINIMAX_GROUP_ID=<your group id>
 # Optional: set explicitly; otherwise generated with 0600 in the data directory.
 # Rotating these invalidates all admin tokens / tickets.
-# ADMIN_TOKEN_SECRET=<openssl rand -hex 32>
-# STORIES_TICKET_SECRET=<openssl rand -hex 32>
-# Optional search key: env-only, never echoed to the browser or stored in SQLite
+# ADMIN_TOKEN_SECRET=<generated secret>
+# STORIES_TICKET_SECRET=<generated secret>
+# Optional search key: read only from env/secret files, never echoed to the browser or stored in SQLite
 # ANYSEARCH_API_KEY=<your key>
 # Optional: AI location (fold world) judge model; default opencode zen go deepseek-v4.1-flash
 # WORLD_GRAPH_KEY=<your key>
@@ -472,7 +478,8 @@ MINIMAX_GROUP_ID=<your group id>
 Generate tokens and protect the file:
 
 ```bash
-openssl rand -hex 16
+openssl rand -hex 16   # use as STORIES_APP_TOKEN
+openssl rand -hex 32   # use as ADMIN_TOKEN_SECRET / STORIES_TICKET_SECRET
 chmod 600 secrets.env
 ```
 
@@ -536,7 +543,7 @@ server {
         proxy_pass http://127.0.0.1:8001;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        # 必须用真实对端覆盖客户端传入的 XFF，禁止 $proxy_add_x_forwarded_for 拼接伪造值
+        # Overwrite any client-supplied XFF with the real peer address (never append it)
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 300s;   # long polling needs a longer read timeout
@@ -637,7 +644,7 @@ Schema migrations run automatically at startup and are additive (new columns/tab
 | Fail-fast startup | The service refuses to start without `STORIES_APP_TOKEN` — it never runs unauthenticated |
 | Fail-closed admin lock | Single-IP (5/60s) and global (20/60s) login locks reject **everyone, including administrators with the correct password**, until the 60s lock expires; deliberate data-security choice |
 | Scoped credentials | Media tickets (12h) reach only `/media/` and `/uploads/`; each mini app needs its own `mini:<app>` ticket; admin tokens live 12h in `sessionStorage` and never enter URLs |
-| Secrets at rest | `secrets.env` is `--env-file` only; token secrets are generated with mode `600`; `ANYSEARCH_API_KEY` and cloud AK/SK are env-only and never echoed/persisted |
+| Secrets at rest | `secrets.env` is `--env-file` only; token secrets are generated with mode `600`; `ANYSEARCH_API_KEY` and cloud AK/SK are read only from env/secret files and never echoed/persisted to SQLite |
 | Schema migrations | `ALTER TABLE` / table creation on startup; old databases upgrade in place |
 | Ticket / admin keys | Generated and persisted automatically (`data/ticket_secret`, `data/admin_token_secret`, mode `600`); survive restarts and never appear in source; rotating invalidates old tickets/tokens |
 
@@ -684,24 +691,25 @@ A backup you never restore is not a backup. Do this quarterly:
 
 ## Configuration
 
-Secret loading priority: **environment variables > `<data>/secrets.json` > `backend/secrets.local.json` > `~/.stories_secrets.json`**.
-Only the files listed here are read; later files in the file list override earlier ones. Environment variables always win.
+Secret loading priority (highest to lowest): **environment variables > `<data>/secrets.json` > `backend/secrets.local.json` > `~/.stories_secrets.json`**.
+Among the JSON files, `<data>/secrets.json` overrides `backend/secrets.local.json`, which overrides `~/.stories_secrets.json`; environment variables always win.
 
 | Variable | Description |
 |---|---|
 | `STORIES_APP_TOKEN` | App access token (**required**; the service refuses to start without it unless `STORIES_ALLOW_NO_AUTH=1` is explicitly set for local debugging) |
-| `ADMIN_PASSWORD` | Admin console password |
+| `ADMIN_PASSWORD` | Admin console password. If unset, a random password is generated at startup and printed to the log (set it explicitly in production) |
 | `ADMIN_TOKEN_SECRET` | Optional HMAC key for admin tokens; if unset, auto-generated as `data/admin_token_secret` with mode `600`. Changing it invalidates all admin tokens |
 | `STORIES_TICKET_SECRET` | Optional HMAC key for URL tickets; if unset, auto-generated as `data/ticket_secret` with mode `600`. Changing it invalidates all tickets |
-| `ANYSEARCH_API_KEY` | Optional Anysearch key; **env-only** — never echoed to the browser and never written to SQLite |
-| `DEEPSEEK_API_KEY` / `DEEPSEEK_API_KEYS` / `DEEPSEEK_BASES` / `DEEPSEEK_KEY_PIN` | DeepSeek official API keys and optional bases / per-character key pinning. Voice transcription only uses official `deepseek.com` bases (`/v1/tools/asr`); relay/custom bases are skipped and fall back to multimodal transcription |
+| `ANYSEARCH_API_KEY` | Optional Anysearch key; read only from env/secret files, never written to SQLite or echoed to the browser |
+| `DEEPSEEK_API_KEY` / `DEEPSEEK_API_KEYS` / `DEEPSEEK_BASES` / `DEEPSEEK_KEY_PIN` | DeepSeek official API keys (single key or comma-separated list) and optional bases / per-character key pinning. Voice transcription only uses official `deepseek.com` bases (`/v1/tools/asr`); relay/custom bases are skipped and fall back to multimodal transcription |
 | `ARK_API_KEY` / `ARK_API_KEYS` | Volcengine Ark (Doubao) key(s) |
-| `DASHSCOPE_API_KEY` / `DASHSCOPE_HOST` | DashScope embeddings, rerank, judge models |
+| `DASHSCOPE_API_KEY` / `DASHSCOPE_HOST` | DashScope embeddings, rerank, and the SystemOne lightweight decision fallback |
 | `MINIMAX_API_KEY` / `MINIMAX_GROUP_ID` | MiniMax TTS and video generation |
 | `XAI_API_KEY` / `XAI_PROXY` | Optional xAI models (requires a SOCKS5 proxy) |
-| `VOLC_AK` / `VOLC_SK`, `ALIYUN_AK` / `ALIYUN_SK` | Optional balance-query credentials; env-only, masked in admin API |
+| `VOLC_AK` / `VOLC_SK`, `ALIYUN_AK` / `ALIYUN_SK` | Optional balance-query credentials; read only from env/secret files, masked in admin API |
 | `WORLD_GRAPH_KEY` / `WORLD_GRAPH_BASE` / `WORLD_GRAPH_MODEL` | Optional AI location judge model (`OPENCODE_GO_KEY` / `OPENCODE_GO_BASE` / `OPENCODE_GO_MODEL` also accepted) |
 | `STORIES_DATA_DIR` | Data directory (default `/app/data` in the image) |
+| `STORIES_DB_PATH` | Optional override for the SQLite database path (default `<STORIES_DATA_DIR>/stories.db`) |
 | `STORIES_CORS_ORIGINS` | Optional comma-separated allowed origins; empty means CORS middleware is not installed |
 | `STORIES_ALLOW_NO_AUTH` | Local debugging only; explicit `1` disables App token checks. Never set in production |
 | `STORIES_MAIL_CONF` | Optional path to the mail notification config file (see below) |
@@ -776,7 +784,7 @@ deep-JSON handling.
 ## Open-source components & credits
 
 This project stands on the following open-source work. The in-app "Settings → Open-source licenses"
-page lists the same set.
+page lists the main runtime components.
 
 ### Client (Flutter / Dart)
 
@@ -838,7 +846,7 @@ Using them means accepting their terms and paying their fees.
 |---|---|
 | DeepSeek platform | Main chat models, web search API, speech recognition (`/v1/tools/asr`) |
 | Volcengine Ark (Doubao) | Main chat, judging, vision, multimodal transcription fallback |
-| Alibaba Cloud DashScope | Text embeddings, rerank |
+| Alibaba Cloud DashScope | Text embeddings, rerank, SystemOne decision fallback |
 | MiniMax | TTS, video generation |
 | anysearch (optional) | Fallback web-search channel |
 | Alibaba Cloud SMS / billing APIs (optional) | Mini-app balance queries |
@@ -881,7 +889,7 @@ and redistribution. However:
 | Single machine, single process | SQLite + in-process queue; no horizontal scaling, and multiple instances would contend for the same database file |
 | No tenant isolation | All characters, messages, and memories live in one dataset; there is no "user" concept, so data cannot be isolated per tenant |
 | Single admin password | The admin console uses one shared password, not an account system |
-| No billing or quotas | No subscriptions, quotas, invoices, or rate limiting; the operator pays for all model usage |
+| No billing or quotas | No billing, subscriptions, invoices, or per-user quotas/rate limits; the operator pays for all model usage |
 | No audit or compliance tooling | No operation audit log, retention policy, or real-name verification |
 
 For a multi-user commercial product you would need to replace the database (PostgreSQL/MySQL),
