@@ -64,6 +64,20 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: python test_memory.py
 
+      - name: Memory regression tests
+        working-directory: backend
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUNBUFFERED: "1"
+        run: python test_memory_regressions.py
+
+      - name: World graph tests
+        working-directory: backend
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUNBUFFERED: "1"
+        run: python test_world_graph.py
+
       - name: Media tests (offline)
         working-directory: backend
         env:
@@ -84,3 +98,41 @@ jobs:
           PYTHONIOENCODING: utf-8
           PYTHONUNBUFFERED: "1"
         run: python test_mailer.py
+
+      - name: Admin tests
+        working-directory: backend
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUNBUFFERED: "1"
+        run: python test_admin.py
+
+      - name: Full-chain tests
+        working-directory: backend
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUNBUFFERED: "1"
+        run: python test_full_chain.py
+
+  client:
+    name: Client (Flutter)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          flutter-version: "3.50.1"
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        working-directory: app
+        run: flutter pub get
+
+      - name: Analyze
+        working-directory: app
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Tests
+        working-directory: app
+        run: flutter test

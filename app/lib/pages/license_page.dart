@@ -57,7 +57,7 @@ class OpenSourceLicensePage extends StatelessWidget {
               style: TextStyle(fontSize: 13, color: Color(0xFF888888), height: 1.5),
             ),
           ),
-          Container(
+          Material(
             color: Colors.white,
             child: Column(
               children: [

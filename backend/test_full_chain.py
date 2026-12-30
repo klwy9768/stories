@@ -887,9 +887,13 @@ check("同文本事件 90 秒内去重（不依赖角色/cid）", bool(_e1) and 
 _e3 = main.db.mini_event_add("todo", "同文本事件", cid=cid2)
 check("同角色同内容 90 秒内仍去重", _e3 == 0, str(_e3))
 
-# 余额小程序
+# 余额小程序（测试环境不依赖真实密钥：设置测试 Key 让 providers() 包含对应平台）
 _cat = c.get("/api/miniapps").json()
 check("余额小程序已注册", any(x.get("id") == "balance" for x in (_cat.get("apps") or [])))
+_bal_env_keys = ("DEEPSEEK_API_KEY", "DEEPSEEK_API_KEYS", "ARK_API_KEY", "ARK_API_KEYS")
+_bal_env_old = {k: os.environ.get(k) for k in _bal_env_keys}
+os.environ["DEEPSEEK_API_KEY"] = "test-ds-key"
+os.environ["ARK_API_KEY"] = "test-ark-key"
 main.mini_balance._CACHE.clear()
 _orig_bal = main.mini_balance.deepseek_balance
 main.mini_balance.deepseek_balance = lambda: {
@@ -934,6 +938,11 @@ finally:
     main.mini_balance.deepseek_balance = _orig_ds3
     main.mini_balance._CACHE.clear()
     main.mini_balance._last_force["ts"] = 0
+    for _k, _v in _bal_env_old.items():
+        if _v is None:
+            os.environ.pop(_k, None)
+        else:
+            os.environ[_k] = _v
 
 _conn_h = main.db.get_conn()
 _conn_h.execute("DELETE FROM mini_events")

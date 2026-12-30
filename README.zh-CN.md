@@ -697,15 +697,23 @@ python test_admin.py          # 管理端
 python test_full_chain.py     # 全链路
 python test_world_graph.py    # AI 位置地点图 / 移动
 python test_voice_image.py    # 真实 TTS / 图片链路（需要外部真实接口）
+
+# Flutter 客户端测试（在仓库根目录下）
+cd ../app
+flutter test
 ```
 
-CI 运行 8 个离线脚本：`test_smoke.py`、`test_security.py`、`test_security_vulns.py`、
-`test_security_hardening.py`、`test_memory.py`、`test_media.py`、`test_logging.py`、
-`test_mailer.py`。测试使用临时数据目录，不会碰生产数据。`test_media.py` 默认不联网，
-需要真实出图/合成时设置 `RUN_MEDIA_API=1`。`test_media.py` 还覆盖语音转写分块、
-DeepSeek `/v1/tools/asr` multipart 请求、非官方 Base 跳过和回退旧多模态转述链路。
-`test_security_hardening.py` 覆盖管理员 fail-closed 锁（锁定期内管理员正确口令也被拒）、
-小程序作用域票据、上传结构校验、语音生命周期和深嵌套 JSON 处理。
+CI 运行 12 个离线后端脚本：`test_smoke.py`、`test_security.py`、`test_security_vulns.py`、
+`test_security_hardening.py`、`test_memory.py`、`test_memory_regressions.py`、`test_world_graph.py`、
+`test_media.py`、`test_logging.py`、`test_mailer.py`、`test_admin.py`、`test_full_chain.py`，
+并运行 Flutter 客户端任务（`flutter pub get`、`flutter analyze`、`flutter test`）。测试使用临时
+数据目录，不会碰生产数据。`test_media.py` 默认不联网，需要真实出图/合成时设置
+`RUN_MEDIA_API=1`。`test_media.py` 覆盖语音转写分块、DeepSeek `/v1/tools/asr` multipart 请求、
+错误码/多 Key 故障转移、非官方 Base 跳过和回退旧多模态转述链路。`test_security_hardening.py`
+覆盖管理员 fail-closed 锁（锁定期内管理员正确口令也被拒）、小程序作用域票据、上传结构校验、
+语音生命周期和深嵌套 JSON 处理。
+客户端测试覆盖 URL/票据辅助函数、API 请求与响应处理、本地个人资料/最高分、开源许可页渲染和
+游戏大厅。
 
 ---
 

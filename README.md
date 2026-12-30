@@ -767,17 +767,25 @@ python test_admin.py          # admin API
 python test_full_chain.py     # end-to-end flows
 python test_world_graph.py    # AI location graph/movement
 python test_voice_image.py    # live TTS/image paths (requires real external APIs)
+
+# Flutter client tests (from the repository root)
+cd ../app
+flutter test
 ```
 
-CI runs eight offline scripts: `test_smoke.py`, `test_security.py`, `test_security_vulns.py`,
-`test_security_hardening.py`, `test_memory.py`, `test_media.py`, `test_logging.py`, and
-`test_mailer.py`. Tests use temporary data directories and never touch production data.
+CI runs twelve offline backend scripts: `test_smoke.py`, `test_security.py`, `test_security_vulns.py`,
+`test_security_hardening.py`, `test_memory.py`, `test_memory_regressions.py`, `test_world_graph.py`,
+`test_media.py`, `test_logging.py`, `test_mailer.py`, `test_admin.py`, and `test_full_chain.py`,
+plus a Flutter client job (`flutter pub get`, `flutter analyze`, `flutter test`). Tests use temporary
+data directories and never touch production data.
 `test_media.py` is offline by default; set `RUN_MEDIA_API=1` to hit the real image/TTS APIs.
-It also covers speech-transcription chunking, DeepSeek `/v1/tools/asr` multipart requests,
-non-official base skipping, and fallback to the legacy multimodal transcription chain.
+It covers speech-transcription chunking, DeepSeek `/v1/tools/asr` multipart requests, error/key
+failover, non-official base skipping, and fallback to the legacy multimodal transcription chain.
 `test_security_hardening.py` covers the fail-closed admin lock (including the administrator being
 rejected during a lock), scoped mini-app tickets, upload structure validation, voice lifecycle and
 deep-JSON handling.
+Client tests cover URL/ticket helpers, API request/response handling, local profile/scores, license
+page rendering, and the games hub.
 
 ---
 

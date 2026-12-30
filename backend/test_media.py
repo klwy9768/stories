@@ -216,12 +216,16 @@ finally:
 _orig_open = _ai.urllib.request.urlopen
 _orig_keys = _ai._deepseek_keys
 _orig_base = _ai._deepseek_base_of
+_orig_cd = dict(_ai._key_cooldown)
 _seen = {}
 
 
 class _AsrResp:
     def __init__(self, payload):
-        self._b = json.dumps(payload).encode("utf-8")
+        if isinstance(payload, str):
+            self._b = payload.encode("utf-8")
+        else:
+            self._b = json.dumps(payload).encode("utf-8")
 
     def read(self, n=-1):
         return self._b if n is None or n < 0 else self._b[:n]
@@ -258,10 +262,107 @@ try:
     check("非官方 base 跳过 ASR（不误发中转）", r is None and not _called, str(r))
     r = _ai.deepseek_asr(b"x" * (8 * 1024 * 1024 + 1), "audio.wav")
     check("ASR 超过 8MiB 直接拒绝", r is None, str(r))
+
+    # 错误状态与多 Key 故障转移
+    _ai._deepseek_keys = lambda: ["sk-unit-test-1", "sk-unit-test-2"]
+    _ai._deepseek_base_of = lambda keys: {k: "https://api.deepseek.com/v1" for k in keys}
+    _ai._key_cooldown.clear()
+    _calls = []
+
+    def _install(status_by_key, payload_by_key=None):
+        payload_by_key = payload_by_key or {}
+
+        def _open(req, timeout=0):
+            key = (req.get_header("Authorization") or "").replace("Bearer ", "")
+            _calls.append(key)
+            st = status_by_key.get(key, 200)
+            body = payload_by_key.get(key, {"text": "OK", "duration_ms": 100})
+            raw = body if isinstance(body, str) else json.dumps(body)
+            if st != 200:
+                raise _ai.urllib.error.HTTPError(
+                    req.full_url, st, "err", {}, io.BytesIO(raw.encode("utf-8")))
+            return _AsrResp(raw)
+        _ai.urllib.request.urlopen = _open
+
+    _install({"sk-unit-test-1": 402}, {"sk-unit-test-1": '{"error":"insufficient balance"}'})
+    r = _ai.deepseek_asr(b"RIFF....WAVE", "audio.wav")
+    check("ASR 账号余额不足时换下一把 Key",
+          r == "OK" and _calls == ["sk-unit-test-1", "sk-unit-test-2"],
+          str(_calls))
+    check("ASR 余额不足 Key 进入长冷却（>600s）",
+          _ai._key_cooldown.get("sk-unit-test-1", 0) > time.time() + 600)
+
+    _calls.clear()
+    _ai._key_cooldown.clear()
+    _install({"sk-unit-test-1": 429})
+    r = _ai.deepseek_asr(b"RIFF....WAVE", "audio.wav")
+    check("ASR 429 限流时换下一把 Key", r == "OK" and len(_calls) == 2, str(_calls))
+    _cd429 = _ai._key_cooldown.get("sk-unit-test-1", 0) - time.time()
+    check("ASR 429 只短冷却（≤120s，避免拖累对话）", 0 < _cd429 <= 120, str(round(_cd429, 1)))
+
+    _calls.clear()
+    _ai._key_cooldown.clear()
+    _install({"sk-unit-test-1": 400})
+    r = _ai.deepseek_asr(b"RIFF....WAVE", "audio.wav")
+    check("ASR 400 格式错误不换 Key、直接回退", r is None and _calls == ["sk-unit-test-1"], str(_calls))
+
+    _calls.clear()
+    _install({"sk-unit-test-1": 413})
+    r = _ai.deepseek_asr(b"RIFF....WAVE", "audio.wav")
+    check("ASR 413 超限直接失败、不重试", r is None and _calls == ["sk-unit-test-1"], str(_calls))
+
+    _calls.clear()
+    _install({"sk-unit-test-1": 503})
+    r = _ai.deepseek_asr(b"RIFF....WAVE", "audio.wav")
+    check("ASR 503 服务繁忙时换 Key", r == "OK" and len(_calls) == 2, str(_calls))
+
+    _calls.clear()
+    _ai._key_cooldown.clear()
+    _install({}, {"sk-unit-test-1": "{not-json"})
+    r = _ai.deepseek_asr(b"RIFF....WAVE", "audio.wav")
+    check("ASR 响应非法 JSON 不抛异常且换 Key",
+          r == "OK" and _calls == ["sk-unit-test-1", "sk-unit-test-2"], str(_calls))
 finally:
     _ai.urllib.request.urlopen = _orig_open
     _ai._deepseek_keys = _orig_keys
     _ai._deepseek_base_of = _orig_base
+    _ai._key_cooldown.clear()
+    _ai._key_cooldown.update(_orig_cd)
+
+# 多分块拼接 + 非法 WAV 拒绝
+_orig_chunks = media._asr_chunks
+_orig_ds = _ai.deepseek_asr
+try:
+    media._asr_chunks = lambda p: [b"wav1", b"wav2"]
+    _ai.deepseek_asr = lambda data, filename="audio.wav", timeout=120: (
+        "你好" if data == b"wav1" else "世界")
+    check("ASR 多分块中文结果无缝拼接", media._deepseek_asr(wav_path) == "你好世界",
+          repr(media._deepseek_asr(wav_path)))
+    _ai.deepseek_asr = lambda data, filename="audio.wav", timeout=120: (
+        "hello" if data == b"wav1" else "world")
+    check("ASR 多分块英文结果补空格", media._deepseek_asr(wav_path) == "hello world",
+          repr(media._deepseek_asr(wav_path)))
+    _ai.deepseek_asr = lambda *a, **k: None
+    check("ASR 中途某块失败整体回退", media._deepseek_asr(wav_path) is None)
+finally:
+    media._asr_chunks = _orig_chunks
+    _ai.deepseek_asr = _orig_ds
+
+bad_wav = os.path.join(TEST_DATA, "asr_bad_rate.wav")
+with _wave.open(bad_wav, "wb") as _wf:
+    _wf.setnchannels(1)
+    _wf.setsampwidth(2)
+    _wf.setframerate(11025)
+    _wf.writeframes(b"\x00\x00" * 1000)
+check("非白名单采样率 WAV 不送 ASR（交回旧链路）",
+      media._asr_direct_wav_chunks(bad_wav) is None)
+_8bit_wav = os.path.join(TEST_DATA, "asr_8bit.wav")
+with _wave.open(_8bit_wav, "wb") as _wf:
+    _wf.setnchannels(1)
+    _wf.setsampwidth(1)
+    _wf.setframerate(16000)
+    _wf.writeframes(b"\x00" * 1000)
+check("8-bit WAV 不送 ASR", media._asr_direct_wav_chunks(_8bit_wav) is None)
 
 print("\n" + "=" * 60)
 print("结果：%d 通过，%d 失败" % (ok, fail))

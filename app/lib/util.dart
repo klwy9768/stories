@@ -8,7 +8,6 @@ import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
 
 import 'api.dart';
-import 'secrets.dart';
 
 const kWeChatLight = Color(0xFFEDEDED);
 const kWeChatGreen = Color(0xFF95EC69);

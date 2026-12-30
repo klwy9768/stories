@@ -13,7 +13,8 @@ String apiBase = 'https://your-server.example.com';
 
 /// 旧版明文地址自动迁移到 HTTPS（2026-09 起全站 HTTPS）
 String migrateBase(String v) {
-  if (v.startsWith('http://your-server.example.com')) return 'https://your-server.example.com';
+  const legacy = 'http://your-server.example.com';
+  if (v.startsWith(legacy)) return 'https://your-server.example.com${v.substring(legacy.length)}';
   return v;
 }
 
