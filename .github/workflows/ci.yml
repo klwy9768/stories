@@ -119,20 +119,29 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
-        with:
-          flutter-version: "3.50.1"
-          channel: stable
-          cache: true
+      - name: Install Flutter
+        env:
+          FLUTTER_VERSION: "3.50.1"
+          FLUTTER_SUPPRESS_ANALYTICS: "true"
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" --version
 
       - name: Install dependencies
         working-directory: app
+        env:
+          FLUTTER_SUPPRESS_ANALYTICS: "true"
         run: flutter pub get
 
       - name: Analyze
         working-directory: app
+        env:
+          FLUTTER_SUPPRESS_ANALYTICS: "true"
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
 
       - name: Tests
         working-directory: app
+        env:
+          FLUTTER_SUPPRESS_ANALYTICS: "true"
         run: flutter test
