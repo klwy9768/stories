@@ -11,7 +11,7 @@ ARG PIP_INDEX_URL=https://pypi.org/simple
 # imageio-ffmpeg 自带静态 ffmpeg（0.7.0 wheel 约 28MB，比 apt 安装快/小），
 # 用于把 App 上传的 m4a/aac 等语音转成 DeepSeek 语音识别要求的 16-bit PCM WAV
 RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" \
-    fastapi==0.168.4 \
+    fastapi==0.168.5 \
     starlette==1.11.2 \
     uvicorn==0.58.0 \
     pydantic==2.14.4 \
