@@ -1,0 +1,2 @@
+# 开发/测试依赖统一引用运行时清单（Dependabot 同时跟踪本文件与 requirements.txt）
+-r requirements.txt

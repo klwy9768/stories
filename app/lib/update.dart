@@ -145,12 +145,18 @@ Future<void> _downloadAndInstall(BuildContext context, Map<String, dynamic> info
     final total = resp.contentLength ?? (info['size'] as num?)?.toInt() ?? 0;
     final sink = f.openWrite();
     var got = 0;
-    await for (final chunk in resp.stream.timeout(const Duration(seconds: 30))) {
-      got += chunk.length;
-      sink.add(chunk);
-      if (total > 0) progress.value = (got / total).clamp(0.0, 1.0);
+    try {
+      await for (final chunk in resp.stream.timeout(const Duration(seconds: 30))) {
+        got += chunk.length;
+        sink.add(chunk);
+        if (total > 0) progress.value = (got / total).clamp(0.0, 1.0);
+      }
+    } finally {
+      // 下载中途断流/超时也必须关闭文件句柄；close 自身异常不覆盖原始下载错误
+      try {
+        await sink.close();
+      } catch (_) {}
     }
-    await sink.close();
     if (context.mounted) {
       try {
         Navigator.of(context, rootNavigator: true).pop();
@@ -203,6 +209,12 @@ Future<void> _downloadAndInstall(BuildContext context, Map<String, dynamic> info
     }
   } catch (e, st) {
     Log.error('update', '下载更新失败: $e', st);
+    // 清理半截安装包，避免占用空间或下次被误用
+    try {
+      final partial = File(
+          '${(await getApplicationDocumentsDirectory()).path}${Platform.pathSeparator}Stories_update.apk');
+      if (await partial.exists()) await partial.delete();
+    } catch (_) {}
     if (!dialogClosed && context.mounted) {
       try {
         Navigator.of(context, rootNavigator: true).pop();

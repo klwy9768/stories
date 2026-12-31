@@ -269,13 +269,22 @@ class _ChatPageState extends State<ChatPage>
     final chat = (r['chat'] as Map?)?.cast<String, dynamic>();
     final ch = (r['character'] as Map?)?.cast<String, dynamic>();
     if (!mounted) return;
+    final nextTyping = r['typing'] == true;
+    final nextBg = chat != null ? (chat['background'] ?? '') as String : _bg;
+    final nextName = ch != null ? (ch['name'] ?? _name) as String : _name;
+    final nextAvatar = ch != null ? ch['avatar'] as String? : _avatar;
+    // 空闲长轮询（约每 25s 一次）返回的 typing/背景/昵称/头像通常没变：不变就不整页 setState
+    if (nextTyping == _typing &&
+        nextBg == _bg &&
+        nextName == _name &&
+        nextAvatar == _avatar) {
+      return;
+    }
     setState(() {
-      _typing = r['typing'] == true;
-      if (chat != null) _bg = (chat['background'] ?? '') as String;
-      if (ch != null) {
-        _name = (ch['name'] ?? _name) as String;
-        _avatar = ch['avatar'] as String?;
-      }
+      _typing = nextTyping;
+      _bg = nextBg;
+      _name = nextName;
+      _avatar = nextAvatar;
     });
   }
 

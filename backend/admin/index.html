@@ -370,7 +370,7 @@ async function saveChar(id) {
 
 async function delChar(id) {
   const c = CHARS.find(x => x.id === id);
-  if (!confirm(`确认删除角色「${c.name}」？聊天记录与知识库都会删除！`)) return;
+  if (!confirm('确认删除角色「' + ((c && c.name) || id) + '」？聊天记录与知识库都会删除！')) return;
   await api('/api/character/delete', {json: {id}});
   toast('已删除'); renderChars();
 }
@@ -648,7 +648,7 @@ async function delRecMsg(id) {
 async function clearRec() {
   if (REC_CHAR == null) return;
   const c = CHARS.find(x => x.id == REC_CHAR);
-  if (!confirm(`清空「${c ? c.name : REC_CHAR}」的全部消息？此操作不可恢复（保留开场白）`)) return;
+  if (!confirm('清空「' + ((c && c.name) || REC_CHAR) + '」的全部消息？此操作不可恢复（保留开场白）')) return;
   await api('/admin/api/messages/clear', {json: {id: parseInt(REC_CHAR)}});
   REC_SEL.clear();
   toast('已清空');

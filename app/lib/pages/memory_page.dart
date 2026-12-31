@@ -120,6 +120,7 @@ class _MemoryPageState extends State<MemoryPage> {
         ],
       ),
     );
+    ctl.dispose();
     if (v == null || v.isEmpty) return;
     await _update(it, content: v);
     if (mounted) showToast(context, '已保存（会重新学习这句话）');

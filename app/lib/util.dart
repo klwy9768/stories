@@ -169,6 +169,7 @@ class DefaultAvatar extends StatelessWidget {
             File(url!.substring(7)),
             width: size,
             height: size,
+            cacheWidth: (size * 3).round(),
             fit: BoxFit.cover,
             errorBuilder: (_, _, _) => _fallback(),
           ),
@@ -586,7 +587,7 @@ Future<void> ensureAllFilesAccess(BuildContext context) async {
   }
 }
 
-/// 清理临时缓存（视频缩略图 vt_*、转 JPEG 中间文件 jpeg_*、收藏下载 fav_*），防止长期累积占空间
+/// 清理临时缓存（视频缩略图 vt_*、转 JPEG 中间文件 jpeg_*、收藏下载 fav_*、录音临时文件 rec_*），防止长期累积占空间
 Future<void> cleanupTempCache({int days = 3}) async {
   try {
     final dir = await getTemporaryDirectory();
@@ -594,7 +595,12 @@ Future<void> cleanupTempCache({int days = 3}) async {
     await for (final f in dir.list()) {
       if (f is! File) continue;
       final n = f.path.split(Platform.pathSeparator).last;
-      if (!(n.startsWith('vt_') || n.startsWith('jpeg_') || n.startsWith('fav_'))) continue;
+      if (!(n.startsWith('vt_') ||
+          n.startsWith('jpeg_') ||
+          n.startsWith('fav_') ||
+          n.startsWith('rec_'))) {
+        continue;
+      }
       try {
         final st = await f.stat();
         if (st.modified.isBefore(cutoff)) await f.delete();
@@ -657,6 +663,7 @@ class _VideoThumbState extends State<VideoThumb> {
         : Image.file(File(_file!),
             width: widget.width,
             height: widget.height,
+            cacheWidth: widget.width.round(),
             fit: BoxFit.cover,
             errorBuilder: (_, _, _) => fallback);
     if (widget.radius != null) {

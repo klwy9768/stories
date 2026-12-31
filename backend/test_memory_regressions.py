@@ -65,7 +65,7 @@ def fake_embed(texts, timeout=0):
 
 
 knowledge._embed = fake_embed
-knowledge._rerank = lambda q, docs: None
+knowledge._rerank = lambda q, docs, **k: None
 _judge = {"p": 0.1}
 ai.decision_probs = lambda state, questions, timeout=8: {k: _judge["p"] for k in questions}
 
@@ -260,6 +260,44 @@ check("关键词兜底命中正确条目",
       any("生日" in (r.get("content") or "") for r in kb_kw),
       str([r.get("content") for r in kb_kw])[:120])
 STATE["fail"] = False
+
+print("\n[12] 知识库矩阵缓存：分数一致性、二次重建复用与 JSON 安全")
+import json as _json
+import numpy as _np_test
+knowledge._embed = fake_embed
+knowledge._rerank = lambda q, docs, **k: None
+knowledge._embed_fail_until = 0.0
+knowledge.rebuild_scope("character", cid)
+ent1 = knowledge._load("character", cid)
+qvec = knowledge.embed_query("小林生日", timeout=5) or fake_embed(["生日"])[0]
+sc_mat = dict((id(it), sc) for it, sc in knowledge.score_all(qvec, ent1))
+sc_ref = {id(it): knowledge._cosine(qvec, it["vector"]) for it in ent1}
+diff_max = max([abs(sc_mat.get(id(it), 0) - sc_ref[id(it)]) for it in ent1] or [0.0])
+check("矩阵打分与逐条余弦一致（误差 < 1e-5）", len(ent1) > 0 and diff_max < 1e-5, "max_diff=%.2e" % diff_max)
+check("缓存向量使用 numpy 视图降低内存占用",
+      knowledge._np is None or isinstance(ent1[0]["vector"], _np_test.ndarray))
+# 第二次重建：old_map 直接复用缓存中的向量（含 numpy 视图），验证不写坏 JSON、不触发 ndarray 真值异常
+_embed_calls = {"n": 0}
+_orig_embed = knowledge._embed
+def _count_embed(texts, timeout=0):
+    _embed_calls["n"] += len(texts)
+    return _orig_embed(texts)
+knowledge._embed = _count_embed
+n_re = knowledge.rebuild_scope("character", cid)
+knowledge._embed = _orig_embed
+check("二次重建复用缓存向量成功", n_re == len(ent1), "n_re=%s len=%s" % (n_re, len(ent1)))
+check("二次重建未对已缓存向量重复调 embedding", _embed_calls["n"] == 0, "embed_calls=%d" % _embed_calls["n"])
+on_disk = _json.load(open(knowledge._vector_path("character", cid), encoding="utf-8"))
+check("落盘向量仍是普通 JSON 浮点数组",
+      isinstance(on_disk, list) and on_disk and isinstance(on_disk[0]["vector"], list)
+      and isinstance(on_disk[0]["vector"][0], float), str(type(on_disk[0]["vector"]) if on_disk else None))
+kb_r = knowledge.retrieve("小林生日", cid, top_k=2)
+try:
+    _json.dumps(kb_r, ensure_ascii=False)
+    _json_ok = True
+except Exception:
+    _json_ok = False
+check("retrieve 结果可直接 JSON 序列化", bool(kb_r) and _json_ok)
 
 print("\n" + "=" * 60)
 print("结果：%d 通过，%d 失败" % (ok, fail))

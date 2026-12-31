@@ -87,8 +87,10 @@ class _GroupChatPageState extends State<GroupChatPage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      _startTimer();
-      if (_routeVisible) _sync();
+      if (_routeVisible) {
+        _startTimer();
+        _sync();
+      }
     } else if (state == AppLifecycleState.paused) {
       _stopTimer();
     }

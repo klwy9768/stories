@@ -73,9 +73,18 @@ def _split_keys(*vals):
 
 
 def deepseek_balance() -> dict:
-    keys = _split_keys(secrets_cfg.get("DEEPSEEK_API_KEYS"), secrets_cfg.get("DEEPSEEK_API_KEY"))
-    if not keys:
+    all_keys = _split_keys(secrets_cfg.get("DEEPSEEK_API_KEYS"), secrets_cfg.get("DEEPSEEK_API_KEY"))
+    if not all_keys:
         return {"ok": False, "error": "未配置 DEEPSEEK_API_KEY（或 DEEPSEEK_API_KEYS）"}
+    # 只把官方 base 的 Key 发往 api.deepseek.com：中转 Key 发到官方既泄密又必然鉴权失败
+    try:
+        import ai as _ai
+        base_of = _ai._deepseek_base_of(all_keys)
+        keys = [k for k in all_keys if _ai._is_official_ds_base(base_of.get(k) or "")]
+    except Exception:
+        keys = all_keys if not secrets_cfg.get("DEEPSEEK_BASES") else []
+    if not keys:
+        return {"ok": False, "error": "未配置官方 DeepSeek Key（中转账号跳过官方余额查询）"}
     accts = []
     for k in keys:
         item = {"suffix": "…" + k[-4:]}
@@ -98,7 +107,7 @@ def deepseek_balance() -> dict:
     ok_accts = [a for a in accts if a.get("ok")]
     if not ok_accts:
         return {"ok": False, "error": accts[0].get("error") or "查询失败"}
-    if len(keys) == 1:
+    if len(accts) == 1:
         a = accts[0]
         detail_parts = []
         if a.get("granted") not in (None, ""):

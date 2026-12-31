@@ -11,7 +11,7 @@
 **数据安全是本项目的首要设计目标之一**，详见[安全与数据保护](#安全与数据保护)。
 
 > 本仓库是**框架代码**：不含任何用户数据、模型密钥、签名密钥或第三方美术素材。
-> 角色人设、提示词等业务内容由使用者在后台自行配置。
+> 角色人设、提示词等业务内容由使用者在后台自行配置（仅离线 `DEMO=true` 演示模式内置 3 段虚构示例对话）。
 
 **所有内置提示词均已做合规化处理**；使用者可以按需自行修改，但必须遵守所在地法律法规，
 修改与使用产生的一切后果由使用者自行承担。
@@ -353,7 +353,7 @@ App / 管理凭据
 
 ### 管理员登录采用 fail-closed：管理员也会被锁在外头
 
-- 管理员登录失败按两个维度限速：**单来源 IP：60 秒内 5 次**，**全局：60 秒内 20 次**。
+- 管理员登录失败按两个维度限制：**单来源 IP 累计 5 次** 或 **全局累计 20 次** 即锁定管理员登录 **60 秒**；连续 5 分钟没有失败记录时计数自动清零。
 - 任一锁生效后，**服务端会在校验口令之前直接拒绝所有登录请求——即使输入正确的管理员口令、即使是管理员本人，也一样被拒绝**，直到 60 秒锁到期；管理员没有任何后门可以绕过。
 - **这是为了数据安全刻意做的设计。** 它防止攻击者在触发锁之后继续高速猜测口令，并明确选择“宁可暂时拒绝管理员登录，也不能让聊天记录、长期记忆、角色数据、模型配置和 API 密钥面临泄露风险”。代价是滥用触发锁后会出现最多约 60 秒的管理员登录不可用窗口；请在锁到期后重试，不要继续发送错误口令。
 - 已经签发且未过期的管理令牌仍可使用到 **12 小时** TTL 到期，因此正在进行的后台操作不会被打断。
@@ -366,7 +366,7 @@ App / 管理凭据
 - **作用域票据**：12 小时通用媒体票据只能访问 `/media/`、`/uploads/`；每个小程序使用独立的 `mini:<app>` 票据，只能访问自身白名单 KV/事件及只读 `chars/weather`；余额使用 `scope=balance`。普通 `/api/*` 只接受请求头凭据，不接受 query token；`/api/mini/*` 为兼容旧链接/旧 SDK 仍接受 query 里的作用域票据（当前 SDK 会改放到请求头），`/media/` 与 `/uploads/` 为直接 URL 接受 query 凭据（旧版 App 的媒体 URL 仍兼容 query `APP_TOKEN`）。
 - **上传防护**：图片同时校验魔数与文件结构（PNG 块/CRC、JPEG SOF/SOS/EOI、GIF/WEBP/BMP/HEIC）；音频/视频校验容器头；上传按 1MB 分块流式写入并设置硬上限；用户语音上传有独立配额（每角色 12 次/分钟、300 次/天），未建立消息引用的临时文件立即删除；非内联媒体强制 `Content-Disposition: attachment` + `application/octet-stream`。
 - **请求限制**：解析前中间件预检请求体（`/admin/login` 16 KB、`/api/mini/*` 512 KB、普通 JSON 2 MB、multipart 105 MB），口令长度 ≤ 1024；KV 嵌套深度 ≤ 10 并有行数/字节配额；事件按内容+时间窗口去重并有 5000 行硬上限。
-- **安全响应头**：CSP（`frame-ancestors 'self'`、`connect-src 'self'` 等）、`X-Frame-Options: SAMEORIGIN`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Permissions-Policy`，后台页面加 `Cache-Control: no-store`；nginx 设置 `server_tokens off`。
+- **安全响应头**：CSP（`frame-ancestors 'self'`、`connect-src 'self'` 等）、`X-Frame-Options: SAMEORIGIN`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Permissions-Policy`，后台页面加 `Cache-Control: no-store`；nginx 设置 `server_tokens off`，下面的 nginx 示例还启用了 HSTS 与按来源 IP 的 `limit_req` 限速。
 - **SSRF 防护（`backend/netguard.py`）**：仅允许 `http/https` 且必须解析到公网 IP（拒绝环回、私网、CGNAT、链路本地、IPv4-mapped 私网、保留/组播等）；重定向每一跳重新校验；TCP 连接固定到校验过的 IP（HTTPS 仍按原域名做 SNI 与证书校验）；禁用环境代理；所有抓取响应都有字节上限。
 - **密钥管理**：所有 API Key 只从环境变量或本地密钥文件（建议 `chmod 600`）读取；Anysearch 搜索密钥与云 AK/SK 绝不回显到浏览器、绝不写入 SQLite（`search_api_key`、`volc_ak/sk`、`aliyun_ak/sk` 在管理接口中只返回是否已配置/掩码，写入时直接丢弃）。日志对常见密钥形态脱敏。`secrets.env`、密钥文件和 `data/` 均被 git 与 Docker 构建排除。
 - **运行隔离**：Docker 镜像以非 root **UID/GID 10001** 运行，不包含测试或探针文件，基础镜像固定 digest，所有持久化数据放在明确挂载的数据卷中。回归测试见 [开发与测试](#开发与测试) 与 `backend/test_security*.py`。
@@ -424,6 +424,8 @@ chmod 600 secrets.env
 ```
 
 > `secrets.env` 只通过 `--env-file` 注入，不会打进镜像；请保持 `600` 权限、不要提交到 git，并放在数据卷之外（或仅 root 可读）。
+>
+> 镜像以 `--forwarded-allow-ips=*` 信任 nginx 反代传入的 `X-Forwarded-*`，避免 Docker 端口发布导致客户端 IP 识别与跳转 scheme 出错；请保持 `-p 127.0.0.1:8001:8001`（或 compose 内网）并由 nginx 覆盖 `X-Forwarded-For`，绝不要把 `8001` 直接暴露公网。
 
 ### 3. 构建并启动
 
@@ -445,6 +447,7 @@ docker build -t stories-server .
 
 docker run -d --name stories-server \
   --restart unless-stopped \
+  --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
   -p 127.0.0.1:8001:8001 \
   -v /srv/stories/data:/app/data \
   --env-file ./secrets.env \
@@ -464,6 +467,9 @@ curl -s -H "X-App-Token: <你的访问令牌>" http://127.0.0.1:8001/api/app_ver
 nginx 示例（把 `example.com` 换成你的域名）：
 
 ```nginx
+# API 按来源 IP 限速（超限返回 429）
+limit_req_zone $binary_remote_addr zone=stories_api:10m rate=10r/s;
+
 server {
     listen 443 ssl http2;
     server_name example.com;
@@ -472,7 +478,11 @@ server {
     ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
 
-    client_max_body_size 105m;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    limit_req_status 429;
+
+    # 默认请求体上限；仅上传路由在下方单独放宽。
+    client_max_body_size 2m;
     client_body_timeout 30s;
 
     location / {
@@ -487,6 +497,7 @@ server {
 
     location ^~ /api/mini/ {
         client_max_body_size 512k;
+        limit_req zone=stories_api burst=30 nodelay;
         proxy_pass http://127.0.0.1:8001;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
@@ -494,10 +505,57 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
+    # /api/ 默认 2 MB 请求体上限 + 按 IP 限速
+    location /api/ {
+        client_max_body_size 2m;
+        limit_req zone=stories_api burst=30 nodelay;
+        proxy_pass http://127.0.0.1:8001;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+    }
+
+    # 大文件上传路由：仅这些具体端点放宽请求体上限
+    location ~ ^/api/(favorites/upload|music/upload|moments/post)$ {
+        client_max_body_size 105m;
+        limit_req zone=stories_api burst=10 nodelay;
+        proxy_pass http://127.0.0.1:8001;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+    }
+
+    location ~ ^/api/(chat/send_video|group/send_video)$ {
+        client_max_body_size 55m;
+        limit_req zone=stories_api burst=10 nodelay;
+        proxy_pass http://127.0.0.1:8001;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+    }
+
+    location ~ ^/api/(character/avatar|chat/send_image|chat/voice|group/send_image|kb/upload)$ {
+        client_max_body_size 12m;
+        limit_req zone=stories_api burst=20 nodelay;
+        proxy_pass http://127.0.0.1:8001;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+    }
+
     # 管理后台额外加一层 Basic 认证
     location /admin {
         auth_basic "admin";
         auth_basic_user_file /etc/nginx/.htpasswd;
+        client_max_body_size 15m;
         proxy_pass http://127.0.0.1:8001;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
@@ -518,6 +576,7 @@ server {
     }
 }
 ```
+示例已启用 **HSTS**、按来源 IP 的 **`limit_req`** 限速（超限返回 `429`），并把 **`/api/` 默认请求体上限降为 2 MB**，仅上传路由单独放宽。`Dockerfile` 以 `--forwarded-allow-ips=*` 启动 uvicorn，确保经 Docker 端口发布时仍能信任 nginx 传入的 `X-Forwarded-*`；请保持 `8001` 只绑定 `127.0.0.1`（或 compose 内网）、用 `$remote_addr` 覆盖 `X-Forwarded-For`，绝不要把 `8001` 直接暴露公网——否则管理员登录的按 IP 限速与 `/admin` 跳转 scheme 都会出错。
 
 申请证书：
 
@@ -541,7 +600,14 @@ flutter build apk --release \
 
 产物：`build/app/outputs/flutter-apk/app-release.apk`。APK 内的令牌可被提取，请只安装在自己的受信任设备上，不要公开分发带令牌的安装包。
 
-把 APK 放到服务器的 `uploads/` 目录，即可通过 `/uploads/Stories.apk` 提供更新下载。
+如需 App 内更新，把 APK 放到 `<data>/uploads/Stories.apk`（访问路径 `/uploads/Stories.apk`），并写入
+`<data>/app_version.json`，`GET /api/app_version` 才会提示更新：
+
+```json
+{"version": "1.0.1", "notes": "更新弹窗里显示的说明", "apk": "/uploads/Stories.apk", "sha256": "<APK 的 sha256>", "size": 12345678}
+```
+
+客户端会把 `version` 与内置版本比较，下载 `apk` 后校验 `size` 及 `sha256`（或 `md5`）再安装；两者都缺失时会拒绝安装。
 
 ### 6. 升级与回滚
 
@@ -554,12 +620,14 @@ git pull
 docker build -t stories-server:new .
 docker stop stories-server && docker rm stories-server
 docker run -d --name stories-server --restart unless-stopped \
+  --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
   -p 127.0.0.1:8001:8001 -v /srv/stories/data:/app/data \
   --env-file ./secrets.env stories-server:new
 
 # 回滚：先停掉并删除当前容器，再换回旧 tag
 docker stop stories-server && docker rm stories-server
 docker run -d --name stories-server --restart unless-stopped \
+  --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
   -p 127.0.0.1:8001:8001 -v /srv/stories/data:/app/data \
   --env-file ./secrets.env stories-server:old
 ```
@@ -578,7 +646,7 @@ docker run -d --name stories-server --restart unless-stopped \
 | 单卷存储 | 数据库、媒体、向量、上传全部在挂载卷，容器随时可重建 |
 | 非 root 运行 | 镜像以 UID/GID `10001` 运行，`/srv/stories/data` 需归属 `10001:10001` |
 | 启动即校验 | 未配置 `STORIES_APP_TOKEN` 直接拒绝启动，不会以「零鉴权」状态裸奔 |
-| 管理员登录 fail-closed | 单 IP（5 次/60 秒）与全局（20 次/60 秒）锁生效时，**所有人包括输入正确口令的管理员都被拒绝**，直到 60 秒锁到期；这是为了数据安全刻意选择的策略 |
+| 管理员登录 fail-closed | 单 IP 累计 5 次或全局累计 20 次失败即触发 60 秒登录锁（连续 5 分钟无失败时计数清零），锁生效时**所有人包括输入正确口令的管理员都被拒绝**；这是为了数据安全刻意选择的策略 |
 | 作用域凭据 | 12h 媒体票据只能访问 `/media/`、`/uploads/`；每个小程序单独申请 `mini:<app>` 票据；管理令牌 12h 存 `sessionStorage`，不进 URL |
 | 密钥保护 | `secrets.env` 只用于 `--env-file`；令牌密钥自动生成且权限 `600`；`ANYSEARCH_API_KEY`、云 AK/SK 只从环境变量/密钥文件读取，不回显不落库 |
 | 表结构迁移 | 启动时按需 `ALTER TABLE` / 建表，老库可直接升级，无需手工改表 |
@@ -690,30 +758,37 @@ python test_security_vulns.py # Host / 登录锁 / 响应头回归
 python test_security_hardening.py # 作用域票据、语音、深嵌套 JSON、图片结构、SSRF 等
 python test_memory.py         # 记忆系统
 python test_memory_regressions.py # 记忆 / 知识库回归
-python test_media.py          # 媒体（默认离线桩；RUN_MEDIA_API=1 才打真实接口）
+python test_media.py          # 媒体与本地 ffmpeg 转码实测（默认离线；RUN_MEDIA_API=1 才打真实接口）
 python test_logging.py        # 日志（含密钥脱敏）
 python test_mailer.py         # 邮件通知（离线）
 python test_admin.py          # 管理端
 python test_full_chain.py     # 全链路
 python test_world_graph.py    # AI 位置地点图 / 移动
-python test_voice_image.py    # 真实 TTS / 图片链路（需要外部真实接口）
+python test_audit_fixes.py    # 数据/媒体/记忆/HTTP 连接池审计回归（离线）
+python test_voice_image.py    # 语音管线（默认离线；RUN_LIVE_AI=1 才打真实多模态接口）
 
 # Flutter 客户端测试（在仓库根目录下）
 cd ../app
 flutter test
+flutter test --dart-define=API_BASE=https://example.com
 ```
 
-CI 运行 12 个离线后端脚本：`test_smoke.py`、`test_security.py`、`test_security_vulns.py`、
+后端依赖统一单源维护在 `backend/requirements.txt`（含运行依赖、测试底层 `httpx` 与 `imageio-ffmpeg`），
+`backend/requirements-dev.txt` 直接引用它，Dockerfile 也安装同一文件，避免 CI / Dependabot / 生产镜像版本漂移。
+
+CI 运行 14 个离线后端脚本：`test_smoke.py`、`test_security.py`、`test_security_vulns.py`、
 `test_security_hardening.py`、`test_memory.py`、`test_memory_regressions.py`、`test_world_graph.py`、
-`test_media.py`、`test_logging.py`、`test_mailer.py`、`test_admin.py`、`test_full_chain.py`，
-并运行 Flutter 客户端任务（`flutter pub get`、`flutter analyze`、`flutter test`）。测试使用临时
-数据目录，不会碰生产数据。`test_media.py` 默认不联网，需要真实出图/合成时设置
-`RUN_MEDIA_API=1`。`test_media.py` 覆盖语音转写分块、DeepSeek `/v1/tools/asr` multipart 请求、
-错误码/多 Key 故障转移、非官方 Base 跳过和回退旧多模态转述链路。`test_security_hardening.py`
-覆盖管理员 fail-closed 锁（锁定期内管理员正确口令也被拒）、小程序作用域票据、上传结构校验、
-语音生命周期和深嵌套 JSON 处理。
-客户端测试覆盖 URL/票据辅助函数、API 请求与响应处理、本地个人资料/最高分、开源许可页渲染和
-游戏大厅。
+`test_media.py`、`test_logging.py`、`test_mailer.py`、`test_admin.py`、`test_full_chain.py`、
+`test_audit_fixes.py`、`test_voice_image.py`；另外会构建 Docker 镜像并在镜像内验证非 root 用户、
+`ffmpeg` 软链与真实 m4a→WAV 转码，并通过发布容器端口验证带 `X-Forwarded-Proto: https` 时
+`/admin` 的跳转 scheme；并运行 Flutter 客户端任务（`flutter pub get`、`flutter analyze`、
+带/不带 `API_BASE` 的 `flutter test`）。测试使用临时数据目录，不会碰生产数据。`test_media.py` 默认不联网，
+需要真实出图/合成时设置 `RUN_MEDIA_API=1`。`test_media.py` 覆盖本地 ffmpeg 真实转码分块、语音转写分块、
+DeepSeek `/v1/tools/asr` multipart 请求、错误码/多 Key 故障转移、非官方 Base 跳过和回退旧多模态转述链路。
+`test_security_hardening.py` 覆盖管理员 fail-closed 锁（锁定期内管理员正确口令也被拒）、小程序作用域票据、
+上传结构校验、语音生命周期和深嵌套 JSON 处理。
+客户端测试覆盖 URL/票据辅助函数、API 请求与响应处理、`loadBase` 令牌持久化（含 `API_BASE` 编译包）、
+`LocalDb` 脏检查与并发写盘队列、缓存清理、本地个人资料/最高分、开源许可页渲染和游戏大厅。
 
 ---
 
@@ -737,15 +812,15 @@ CI 运行 12 个离线后端脚本：`test_smoke.py`、`test_security.py`、`tes
 | [webview_flutter](https://github.com/flutter/packages) | BSD-3-Clause | 小程序 WebView 容器 |
 | [shared_preferences](https://github.com/flutter/packages) | BSD-3-Clause | 本地键值存储 |
 | [path_provider](https://github.com/flutter/packages) | BSD-3-Clause | 沙盒目录 |
-| [path](https://github.com/dart-lang/path) | BSD-3-Clause | 路径处理 |
+| [path](https://github.com/dart-lang/core/tree/main/pkgs/path) | BSD-3-Clause | 路径处理 |
 | [http](https://github.com/dart-lang/http) | BSD-3-Clause | HTTP 客户端 |
-| [crypto](https://github.com/dart-lang/crypto) | BSD-3-Clause | 哈希（文件校验） |
-| [convert](https://github.com/dart-lang/convert) | BSD-3-Clause | 编解码 |
+| [crypto](https://github.com/dart-lang/core/tree/main/pkgs/crypto) | BSD-3-Clause | 哈希（文件校验） |
+| [convert](https://github.com/dart-lang/core/tree/main/pkgs/convert) | BSD-3-Clause | 编解码 |
 | [image_picker](https://github.com/flutter/packages) | Apache-2.0 | 系统相机/相册（备用） |
-| [file_picker](https://github.com/miguelpruivo/flutter_file_picker) | MIT | 文件选择 |
-| [open_filex](https://github.com/crazecoder/open_file) | MIT | 打开下载的 APK / 文件 |
+| [file_picker](https://github.com/vicajilau/flutter_file_picker) | MIT | 文件选择 |
+| [open_filex](https://github.com/javaherisaber/open_file) | MIT | 打开下载的 APK / 文件 |
 | [qr_flutter](https://github.com/theyakka/qr.flutter) / [qr](https://github.com/kevmoo/qr.dart) | BSD-3-Clause / Apache-2.0 | 二维码 |
-| [cupertino_icons](https://github.com/flutter/cupertino_icons) | MIT | iOS 风格图标 |
+| [cupertino_icons](https://github.com/flutter/packages/tree/main/third_party/packages/cupertino_icons) | MIT | iOS 风格图标 |
 | [flutter_launcher_icons](https://github.com/fluttercommunity/flutter_launcher_icons)（开发依赖） | MIT | 生成启动图标 |
 | [flutter_lints](https://github.com/flutter/packages)（开发依赖） | BSD-3-Clause | 静态检查规则 |
 | Material Icons | Apache-2.0 | 图标字体 |
@@ -761,14 +836,15 @@ CI 运行 12 个离线后端脚本：`test_smoke.py`、`test_security.py`、`tes
 | 组件 | 许可证 | 用途 |
 |---|---|---|
 | [FastAPI](https://github.com/fastapi/fastapi) | MIT | Web 框架 |
-| [Uvicorn](https://github.com/encode/uvicorn) | BSD-3-Clause | ASGI 服务器 |
+| [Uvicorn](https://github.com/Kludex/uvicorn) | BSD-3-Clause | ASGI 服务器 |
+| [Starlette](https://github.com/Kludex/starlette) | BSD-3-Clause | FastAPI 底层 ASGI 工具包 |
 | [Pydantic](https://github.com/pydantic/pydantic) | MIT | 请求/响应模型 |
 | [python-multipart](https://github.com/Kludex/python-multipart) | Apache-2.0 | 表单与文件上传解析 |
 | [NumPy](https://github.com/numpy/numpy) | BSD-3-Clause | 向量存储与余弦相似度 |
 | [httpx](https://github.com/encode/httpx) | BSD-3-Clause | HTTP 客户端（测试也依赖） |
 | [opencc-python-reimplemented](https://github.com/yichen0831/opencc-python) | Apache-2.0 | 简繁转换（OpenCC 的 Python 实现） |
 
-镜像内还安装 `imageio-ffmpeg`（Python 封装，自带静态 FFmpeg 二进制）用于语音转码；
+镜像内还安装 [`imageio-ffmpeg`](https://github.com/imageio/imageio-ffmpeg)（BSD-2-Clause，Python 封装，自带静态 FFmpeg 二进制）用于语音转码；
 FFmpeg 本身按其构建启用的编解码器适用 LGPL/GPL 许可证。
 
 ### 第三方服务（非开源，需自行申请）
@@ -782,6 +858,8 @@ FFmpeg 本身按其构建启用的编解码器适用 LGPL/GPL 许可证。
 | 阿里云百炼 DashScope | 文本向量（embedding）、重排（rerank）、SystemOne 判定兜底 |
 | MiniMax | 语音合成（TTS）、视频生成 |
 | anysearch（可选） | 联网搜索的备用通道 |
+| OpenCode Zen Go（可选，AI 位置默认判定模型） | 点线世界行程判定模型（`WORLD_GRAPH_*`） |
+| Open-Meteo（免费，无需 Key） | 天气小程序的地理编码与天气预报 |
 | 阿里云短信 / 余额接口（可选） | 小程序余额查询 |
 
 ### 设计思路参考
@@ -797,10 +875,10 @@ FFmpeg 本身按其构建启用的编解码器适用 LGPL/GPL 许可证。
 ## 已知限制
 
 - 单机单进程，不支持多实例横向扩展（SQLite + 进程内队列）
-- 管理后台是共享口令，不是多用户体系；登录采用 **fail-closed**：单 IP 60 秒内失败 5 次或全局 20 次后，即使管理员输入正确口令也会被拒绝直到 60 秒锁到期——这是为了数据安全刻意选择的策略（详见[安全与数据保护](#安全与数据保护)）
+- 管理后台是共享口令，不是多用户体系；登录采用 **fail-closed**：单 IP 失败 5 次或全局失败 20 次后即锁定管理员登录 60 秒（连续 5 分钟无失败时计数清零），即使管理员输入正确口令也会被拒绝直到锁到期——这是为了数据安全刻意选择的策略（详见[安全与数据保护](#安全与数据保护)）
 - 本项目本身不含 TLS：请在前面放 nginx/Caddy
 - 模型供应商需自行申请 Key，费用自负
-- 本项目不附带任何角色人设或素材，需自行创建
+- 本项目不附带生产用的角色人设或素材（仅离线 `DEMO=true` 演示模式内置 3 段虚构示例对话），需自行创建
 
 ---
 
@@ -834,6 +912,7 @@ FFmpeg 本身按其构建启用的编解码器适用 LGPL/GPL 许可证。
 |---|---|---|
 | 提醒插件（reminder） | **提示词与关键词全部留空，功能自动停用** | 需在「设置与日志 → 提醒插件」自行填写判断提示词、提醒提示词与关键词；任一为空时不会向模型注入任何指令 |
 | 角色人设、知识库、语料 | **空** | 全部由使用者自行创建与导入 |
+| 演示模式（`--dart-define=DEMO=true`） | `app/lib/demo_data.dart` 内置 3 段虚构示例对话 | 仅离线预览界面，不连接后端，不含任何真实用户数据 |
 | 内置小游戏 / 小程序 | 中性 | 记账、待办、纪念日、电台、天气、余额 |
 
 **为什么默认留空**：提示词属于业务内容，不同使用者的场景差异很大，交给使用者自行填写更合适；

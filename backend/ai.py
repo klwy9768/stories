@@ -4,6 +4,7 @@
 """Stories AI 引擎：多模型对话（豆包主 + DeepSeek 备用）+ 摘要 + 能力指令 + 主动联系"""
 import datetime as _dt
 import hashlib
+import io
 import json
 import os
 import re
@@ -22,6 +23,11 @@ import media
 import mini_weather
 import logger
 import secrets_cfg
+
+try:
+    import httpx as _httpx
+except Exception:  # 兼容未安装 httpx 的旧运行环境：退回 urllib
+    _httpx = None
 
 DATA_DIR = os.environ.get("STORIES_DATA_DIR", os.path.join(os.path.dirname(__file__), "data"))
 
@@ -466,14 +472,57 @@ def _log(msg: str, level: str = "INFO"):
     logger.log(msg, level=level)
 
 
+_HTTP_CLIENT = None
+_HTTP_CLIENT_LOCK = threading.Lock()
+
+
+def _get_http_client():
+    """进程级 httpx.Client（线程安全、共享 keep-alive 连接池），避免每次 LLM 请求重做 TCP+TLS 握手。"""
+    global _HTTP_CLIENT
+    c = _HTTP_CLIENT
+    if c is None:
+        with _HTTP_CLIENT_LOCK:
+            c = _HTTP_CLIENT
+            if c is None:
+                c = _httpx.Client(
+                    limits=_httpx.Limits(max_connections=64, max_keepalive_connections=32, keepalive_expiry=60),
+                    trust_env=False,  # 不读 HTTP_PROXY 等环境变量；特殊代理只走代码里显式指定的通道
+                    timeout=_httpx.Timeout(90.0),
+                )
+                _HTTP_CLIENT = c
+    return c
+
+
 def _post_json(url: str, payload: dict, api_key: str, timeout: int = 90):
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + api_key},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))
+    """POST JSON 并解析响应。
+
+    保持历史 urllib 契约：非 2xx 抛 urllib.error.HTTPError（e.code / e.read() 均可用，带原始响应体），
+    超时报 TimeoutError('The read operation timed out')，供上层 Key 冷却/切换逻辑原样消费。
+    """
+    if _httpx is None:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + api_key},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    t = max(1.0, float(timeout or 90))
+    try:
+        r = _get_http_client().post(
+            url,
+            content=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + api_key},
+            timeout=_httpx.Timeout(t, connect=min(15.0, t)),
+        )
+    except _httpx.TimeoutException:
+        raise TimeoutError("The read operation timed out") from None
+    except _httpx.HTTPError as e:
+        raise urllib.error.URLError(str(e)) from e
+    if r.status_code >= 400:
+        raise urllib.error.HTTPError(
+            url, r.status_code, r.reason_phrase or "", dict(r.headers), io.BytesIO(r.content))
+    return json.loads(r.content.decode("utf-8"))
 
 
 def _session_sticky(messages) -> str:
@@ -654,9 +703,11 @@ def deepseek_pool_chat(payload: dict, timeout: int = 90) -> str:
         except Exception:
             p["max_tokens"] = 2000
         p["model"] = _ds_model_id(base, str(payload.get("model") or ""))
+        t0 = _time.time()
         try:
             resp = _post_json(base + "/chat/completions", p, key, timeout)
-            _log(f"[ai] deepseek 池调用完成 账号=…{key[-4:]}")
+            _u = (resp.get("usage") or {}) if isinstance(resp, dict) else {}
+            _log(f"[ai] DeepSeek pool 完成 ({(_time.time() - t0):.1f}s) tokens in={_u.get('prompt_tokens', '?')} out={_u.get('completion_tokens', '?')} 账号=…{key[-4:]}")
             return (resp.get("choices", [{}])[0].get("message", {}).get("content", "") or "").strip()
         except urllib.error.HTTPError as e:
             body = ""
@@ -1589,12 +1640,14 @@ DEEPSEEK_TOOLS_BASE = "https://api.deepseek.com"
 
 
 def _deepseek_tool_key() -> str:
-    """官方 DeepSeek Key（Search/Fetch 与模型共用同一套 Bearer 鉴权）"""
+    """官方 DeepSeek Key（Search/Fetch 只支持 api.deepseek.com；中转账号 Key 绝不发给官方域名）"""
     try:
         keys = _deepseek_keys()
+        base_of = _deepseek_base_of(keys)
+        official = [k for k in keys if _is_official_ds_base(base_of.get(k) or DEEPSEEK_BASE)]
+        return _key_order(official)[0] if official else ""
     except Exception:
-        keys = []
-    return keys[0] if keys else ""
+        return ""
 
 
 def deepseek_search(query: str, count: int = 5, need_content: bool = False,

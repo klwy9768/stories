@@ -750,7 +750,7 @@ class _MomentComposePageState extends State<MomentComposePage> {
                           color: Colors.black87,
                           child: const Icon(Icons.play_circle_outline, color: Colors.white, size: 30),
                         )
-                      : Image.file(e.value, width: 90, height: 90, fit: BoxFit.cover),
+                      : Image.file(e.value, width: 90, height: 90, fit: BoxFit.cover, cacheWidth: 270),
                 ),
                 Positioned(
                   right: 0,

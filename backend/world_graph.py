@@ -527,27 +527,12 @@ def _recent_dialog(cid: int, limit: int = 30) -> str:
 
 
 def _schedule_bg(cid: int) -> str:
-    """日程只作为背景（她今天本来在做什么），位置以点线图为准。"""
-    try:
-        import world as _world
-        ws = db.worlds_for_cid(int(cid))
-        own = [w for w in ws if int(w.get("cid") or 0) > 0] or ws
-        if not own:
-            return ""
-        st = _world.world_state(int(own[0]["id"]))
-        ch = st.get("character") or {}
-        act = (ch.get("activity_text") or "").strip()
-        loc = (ch.get("location_name") or "").strip()
-        if not act and not loc:
-            return ""
-        txt = "（%s）%s" % (loc, act) if act else "（%s）" % loc
-        nxt = ch.get("next") or {}
-        if nxt:
-            txt += "；接下来 %s 去%s%s" % (nxt.get("start") or "", nxt.get("location_name") or "",
-                                       nxt.get("activity_text") or "")
-        return txt.strip("；")
-    except Exception:
-        return ""
+    """日程只作为背景（她今天本来在做什么），位置以点线图为准。
+
+    公开版仅包含点线图位置/移动，不包含世界日程子系统（原实现误引用私有
+    构建里的 world 模块，异常被吞掉后此处恒为空）；保留空实现避免死引用。
+    """
+    return ""
 
 
 def judge(cid: int, now: float = None) -> dict:

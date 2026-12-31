@@ -110,8 +110,9 @@ def _vec_pack(vec) -> str:
 
 def _vec_unpack(s: str):
     try:
-        raw = base64.b64decode(str(s or ""))
-        if not raw:
+        # validate=True：拒绝夹杂非法字符的损坏 base64（默认 b64decode 会静默忽略 '!' 等字符）
+        raw = base64.b64decode(str(s or ""), validate=True)
+        if not raw or len(raw) % 4 != 0:
             return None
         if _np is not None:
             return _np.frombuffer(raw, dtype=_np.float32)
@@ -291,19 +292,44 @@ def _load(scope: str) -> dict:
     return ent
 
 
+def _cleanup_stale_tmp(path: str):
+    """清理超过 1 小时的历史临时文件（正常写入瞬间完成，超 1 小时说明写入进程已中断）"""
+    try:
+        cutoff = _time.time() - 3600
+        for fn in os.listdir(os.path.dirname(path) or "."):
+            if fn.startswith(os.path.basename(path) + ".") and fn.endswith(".tmp"):
+                fp = os.path.join(os.path.dirname(path), fn)
+                try:
+                    if os.path.getmtime(fp) < cutoff:
+                        os.remove(fp)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
 def _save(scope: str, items: list):
     """原子落盘（tmp → rename），并失效缓存"""
+    tmp = ""
     try:
         os.makedirs(MEM_DIR, exist_ok=True)
         path = _path(scope)
+        _cleanup_stale_tmp(path)
         tmp = "%s.%d.%d.tmp" % (path, os.getpid(), threading.get_ident())
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(items, f, ensure_ascii=False)
         os.replace(tmp, path)
+        tmp = ""
         with _lock:
             _cache.pop(scope, None)
         return True
     except Exception as e:
+        if tmp:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
         _log("[memory] 落盘失败 %s: %s" % (scope, e), level="WARNING")
         return False
 
@@ -322,17 +348,72 @@ def _schedule_flush(scope: str, delay: float = 3.0):
 
 
 def flush_scope(scope: str):
-    """把内存里的召回统计写回磁盘（仅在确有待写入时）"""
-    with _lock:
-        if not _dirty.get(scope):
-            return
-        ent = _cache.get(scope)
-        if not ent:
+    """把内存里的召回统计写回磁盘（仅在确有待写入时）。
+
+    必须和索引共用同一把范围锁：否则定时器可能用旧快照覆盖索引刚写入的新记忆，
+    而水位已经前移，导致这些记忆永远丢失。
+    """
+    with _index_lock(scope):
+        with _lock:
+            if not _dirty.get(scope):
+                return
+            ent = _cache.get(scope)
+            if not ent:
+                _dirty[scope] = False
+                return
+            items = list(ent["items"])
             _dirty[scope] = False
-            return
-        items = list(ent["items"])
-        _dirty[scope] = False
-    _save(scope, items)
+        _save(scope, items)
+
+
+def clear_scope(scope: str) -> bool:
+    """清空某个范围的记忆（删文件 + 失效缓存 + 取消待落盘）。"""
+    scope = str(scope)
+    with _index_lock(scope):
+        with _lock:
+            t = _flush_timer.pop(scope, None)
+            if t:
+                try:
+                    t.cancel()
+                except Exception:
+                    pass
+            _dirty.pop(scope, None)
+            _cache.pop(scope, None)
+        path = _path(scope)
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except Exception as e:
+            _log("[memory] 清空失败 %s: %s" % (scope, e), level="WARNING")
+            return False
+        return True
+
+
+def remove_mids(scope: str, mids, keep_pinned: bool = True) -> int:
+    """按原消息 mid 删除对应记忆（默认保留 pin 条目），用于回溯/删消息后同步清理已索引记忆。"""
+    ids = {int(x) for x in (mids or []) if int(x) > 0}
+    if not ids:
+        return 0
+    scope = str(scope)
+    with _index_lock(scope):
+        with _lock:
+            t = _flush_timer.pop(scope, None)
+            if t:
+                try:
+                    t.cancel()
+                except Exception:
+                    pass
+            _dirty.pop(scope, None)
+        ent = _load(scope)
+        old_items = list(ent["items"])
+        new_items = [
+            it for it in old_items
+            if not (int(it.get("mid") or 0) in ids and (not keep_pinned or not int(it.get("pin") or 0)))
+        ]
+        removed = len(old_items) - len(new_items)
+        if removed and not _save(scope, new_items):
+            return 0
+        return removed
 
 
 # ============ 入库管道 ============
@@ -515,14 +596,14 @@ def _index_scope_locked(scope: str, cid: int = 0, gid: int = 0, is_group: bool =
             got = None
             for attempt in range(3):
                 got = knowledge._embed([it["content"] for it in batch])
-                if got is not None:
+                if got is not None and len(got) == len(batch):
                     break
                 _time.sleep(1.2 * (attempt + 1))
-            if not got:
-                # 关键：失败时不能推进水位，否则这批消息永久丢失（服务恢复也补不回来）
+            if not got or len(got) != len(batch):
+                # 关键：失败或返回数量不足时不能推进水位，否则缺失消息永久漏索引
                 fail_mid = int(batch[0].get("mid") or 0)
-                _log("[memory] 嵌入批次失败（%d 条，自 mid=%d 起），本轮不推进水位，下轮重试"
-                     % (len(batch), fail_mid), level="WARNING")
+                _log("[memory] 嵌入批次失败/数量不足（%d 条返回 %s，自 mid=%d 起），本轮不推进水位，下轮重试"
+                     % (len(batch), len(got) if isinstance(got, list) else None, fail_mid), level="WARNING")
                 break
             for it, v in zip(batch, got):
                 it["vec_b64"] = _vec_pack(v)
@@ -661,10 +742,12 @@ def _score_scope(ent: dict, q_vecs: list, q_grams: list, cfg: dict, q_terms: lis
     # 关键词（bigram）：专名/人名兜底。
     # 用「查询覆盖率」归一（_kw_score），不再除以 sqrt(len(mem))，长记忆里命中人名也能拿到高分。
     grams = ent["grams"]
+    kws = [0.0] * len(items)
     for i in range(len(items)):
         g = grams[i] if i < len(grams) else set()
         kw = _kw_score_terms(q_terms, g) if q_terms else 0.0
         if kw > 0:
+            kws[i] = kw
             kw *= 0.55  # 与向量分量级对齐：强命中可压过弱向量，但不会无脑压过强向量
         if kw > scores[i]:
             scores[i] = kw
@@ -676,9 +759,17 @@ def _score_scope(ent: dict, q_vecs: list, q_grams: list, cfg: dict, q_terms: lis
         eff = rel * (0.7 + 0.3 * d)
         if eff <= 0:
             continue
-        out.append({"item": it, "rel": rel, "score": eff, "decay": d})
+        out.append({"item": it, "rel": rel, "kw": kws[i], "score": eff, "decay": d})
     out.sort(key=lambda x: -x["score"])
     return out
+
+def _kw_threshold_for(query: str) -> float:
+    """关键词模式的自适应阈值：长句按「命中 2 个 bigram」放宽，短句保持精度。"""
+    n = len(_bigrams(query))
+    if n <= 0:
+        return 0.5
+    return max(0.12, min(0.5, 2.0 / n))
+
 
 def retrieve(cid: int, query_text: str, recent_texts: list = None,
              gids: list = None, same_group_only: bool = True) -> dict:
@@ -716,12 +807,23 @@ def retrieve(cid: int, query_text: str, recent_texts: list = None,
             _log("[memory] embedding 不可用（冷却中或失败），本轮回退关键词检索", level="WARNING")
 
         kw_mode = q_vecs is None
-        char_thr = min(cfg["threshold"], 0.15) if kw_mode else cfg["threshold"]
-        group_thr = min(cfg["group_threshold"], 0.25) if kw_mode else cfg["group_threshold"]
+        if kw_mode:
+            # 关键词模式按查询长度自适应，并在未乘时间衰减的关键词覆盖率上判断阈值
+            kw_thr = _kw_threshold_for(queries[0] if queries else text)
+            char_thr = kw_thr
+            group_thr = min(0.5, kw_thr + 0.1)
+        else:
+            char_thr = cfg["threshold"]
+            group_thr = cfg["group_threshold"]
+
+        def _pass(c, thr):
+            if kw_mode:
+                return float(c.get("kw") or 0.0) >= thr
+            return c["score"] >= thr
 
         char_ent = _load(scope_of_char(cid))
         cands = _score_scope(char_ent, q_vecs, q_grams, cfg, q_terms)
-        cands = [c for c in cands if c["score"] >= char_thr][:12]
+        cands = [c for c in cands if _pass(c, char_thr)][:12]
         for c in cands:
             c["source"] = "character"
 
@@ -730,7 +832,7 @@ def retrieve(cid: int, query_text: str, recent_texts: list = None,
             for gid in (gids or [])[:5]:
                 ge = _load(scope_of_group(gid))
                 gs = _score_scope(ge, q_vecs, q_grams, cfg, q_terms)
-                gs = [c for c in gs if c["score"] >= group_thr][:4]
+                gs = [c for c in gs if _pass(c, group_thr)][:4]
                 for c in gs:
                     c["source"] = "group"
                     c["gid"] = int(gid)
@@ -847,23 +949,24 @@ def apply_forgetting(scope: str) -> int:
     cfg = _cfg()
     if not cfg["forget_enabled"]:
         return 0
-    ent = _load(scope)
-    items = list(ent["items"])
-    if not items:
-        return 0
-    now = _time.time()
-    limit = now - cfg["forget_days"] * 86400
-    n = 0
-    for it in items:
-        if int(it.get("pin") or 0) or int(it.get("dormant") or 0):
-            continue
-        last = float(it.get("recall_ts") or 0) or float(it.get("ts") or 0)
-        if last < limit and int(it.get("recall_n") or 0) <= 1:
-            it["dormant"] = 1
-            n += 1
-    if n and _save(scope, items):
-        _log("[memory] 遗忘处理 %s：%d 条转入 dormant" % (scope, n))
-    return n
+    with _index_lock(scope):
+        ent = _load(scope)
+        items = [dict(it) for it in ent["items"]]
+        if not items:
+            return 0
+        now = _time.time()
+        limit = now - cfg["forget_days"] * 86400
+        n = 0
+        for it in items:
+            if int(it.get("pin") or 0) or int(it.get("dormant") or 0):
+                continue
+            last = float(it.get("recall_ts") or 0) or float(it.get("ts") or 0)
+            if last < limit and int(it.get("recall_n") or 0) <= 1:
+                it["dormant"] = 1
+                n += 1
+        if n and _save(scope, items):
+            _log("[memory] 遗忘处理 %s：%d 条转入 dormant" % (scope, n))
+        return n
 
 
 # ============ 主动回忆 ============

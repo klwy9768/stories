@@ -6,6 +6,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:stories/api.dart' as api;
+import 'package:stories/log.dart' as api_log show Log;
 import 'package:stories/secrets.dart' as app_secrets;
 
 class _SeenRequest {
@@ -166,8 +167,15 @@ void main() {
     api.urlTicketExp = DateTime.now().millisecondsSinceEpoch / 1000.0 + 3600;
     app_secrets.appToken = '';
     await api.Api.loadBase();
-    expect(api.apiBase, 'https://your-server.example.com');
-    expect(app_secrets.appToken, 'persisted-token');
+    if (api.kEnvApiBase.isNotEmpty) {
+      expect(api.apiBase, api.migrateBase(api.kEnvApiBase),
+          reason: 'compiled API_BASE keeps priority for server address');
+    } else {
+      expect(api.apiBase, 'https://your-server.example.com');
+    }
+    expect(app_secrets.appToken, 'persisted-token',
+        reason: 'saved app_token must also load in API_BASE builds (matches background isolate)');
+    expect(api_log.Log.baseUrl, api.apiBase);
     expect(seen, isEmpty, reason: 'usable ticket avoids network call during loadBase');
   });
 }

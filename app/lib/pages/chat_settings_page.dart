@@ -46,10 +46,15 @@ class _ChatSettingsPageState extends State<ChatSettingsPage> {
 
   Future<void> _load() async {
     try {
-      final d = await Api.characterGet(widget.cid);
+      final results = await Future.wait([
+        Api.characterGet(widget.cid),
+        Api.backgrounds(),
+        Api.kbList(widget.cid),
+      ]);
+      final d = results[0];
       final chat = (d['chat'] as Map?)?.cast<String, dynamic>() ?? {};
-      final bg = await Api.backgrounds();
-      final kb = await Api.kbList(widget.cid);
+      final bg = results[1];
+      final kb = results[2];
       String mic = 'send';
       try {
         final prefs = await SharedPreferences.getInstance();

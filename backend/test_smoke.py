@@ -690,7 +690,7 @@ print(f"结果：{ok} 通过，{fail} 失败")
 import time as _wait_time
 _wait_time.sleep(1.2)  # 等待后台线程（摘要/向量化）收尾
 try:
-    db.get_conn().close()
+    main.db.get_conn().close()
 except Exception:
     pass
 try:

@@ -30,6 +30,10 @@ class LocalDb {
   static File? _draftFile;
   static Map<String, dynamic> _drafts = <String, dynamic>{};
   static Timer? _draftSaveTimer;
+  static int _draftRev = 0;      // 草稿变更版本号
+  static int _draftSavedRev = 0; // 已落盘的草稿版本号
+  // 文件写入串行队列：防止两次 _saveNow 并发写同一个 .tmp 互相 rename 冲突/丢写
+  static Future<void> _ioQueue = Future.value();
 
   static Future<void> init() {
     if (_loaded) return Future.value();
@@ -155,40 +159,55 @@ class LocalDb {
     _saveTimer = Timer(const Duration(milliseconds: 1200), _saveNow);
   }
 
-  static Future<void> _saveNow() async {
-    try {
-      final f = _file;
-      if (f == null) return;
-      final rev = _rev;
-      if (rev == _savedRev) return; // 无变更：不做无意义的全量重写
-      final tmp = File('${f.path}.tmp');
-      await tmp.writeAsString(json.encode(_data), flush: true);
-      await tmp.rename(f.path);
-      _savedRev = rev;
-    } catch (_) {}
+  static Future<void> _saveNow() {
+    return _enqueueIo(() async {
+      try {
+        final f = _file;
+        if (f == null) return;
+        final rev = _rev;
+        if (rev == _savedRev) return; // 无变更：不做无意义的全量重写
+        final tmp = File('${f.path}.tmp');
+        await tmp.writeAsString(json.encode(_data), flush: true);
+        await tmp.rename(f.path);
+        _savedRev = rev;
+      } catch (_) {}
+    });
   }
 
   static void _scheduleDraftSave() {
+    _draftRev++;
     _draftSaveTimer?.cancel();
     _draftSaveTimer = Timer(const Duration(milliseconds: 700), _saveDraftsNow);
   }
 
-  static Future<void> _saveDraftsNow() async {
-    try {
-      final f = _draftFile;
-      if (f == null) return;
-      final tmp = File('${f.path}.tmp');
-      await tmp.writeAsString(jsonEncode(_drafts), flush: true);
-      await tmp.rename(f.path);
-    } catch (_) {}
+  static Future<void> _enqueueIo(Future<void> Function() job) {
+    final next = _ioQueue.then((_) => job()).catchError((_) {});
+    _ioQueue = next;
+    return next;
   }
 
-  /// 立即落盘（App 退到后台时调用）
+  static Future<void> _saveDraftsNow() {
+    return _enqueueIo(() async {
+      try {
+        final f = _draftFile;
+        if (f == null || _draftRev == _draftSavedRev) return;
+        final rev = _draftRev;
+        final tmp = File('${f.path}.tmp');
+        await tmp.writeAsString(jsonEncode(_drafts), flush: true);
+        await tmp.rename(f.path);
+        _draftSavedRev = rev;
+      } catch (_) {}
+    });
+  }
+
+  /// 立即落盘（App 退到后台时调用）；通过写入队列排在所有在途写盘之后执行
   static Future<void> flush() async {
     await _ensure(); // 防止在 init 完成前用空数据覆盖缓存文件
     _saveTimer?.cancel();
     _draftSaveTimer?.cancel();
-    await Future.wait([_saveNow(), _saveDraftsNow()]);
+    await _saveNow();
+    await _saveDraftsNow();
+    await _ioQueue;
   }
 
   // ===== 角色 =====
@@ -200,7 +219,7 @@ class LocalDb {
     final last = c['last'] as Map?;
     final chat = (c['chat'] as Map?) ?? {};
     final exist = _chars['$id'];
-    _chars['$id'] = {
+    final next = <String, dynamic>{
       'id': id,
       'name': c['name'] ?? '',
       'avatar': c['avatar'] ?? '',
@@ -213,14 +232,17 @@ class LocalDb {
       'last_ts': last == null ? 0.0 : ((last['ts'] ?? 0) as num).toDouble(),
       'last_read_id': exist is Map ? (exist['last_read_id'] ?? 0) : 0,
     };
+    // 脏检查：首页每 30 秒同步一次，字段没变就不替换也不触发全量序列化写盘
+    if (exist is Map && next.keys.every((k) => exist[k] == next[k])) return;
+    _chars['$id'] = next;
     _scheduleSave();
   }
 
   static Future<List<Map<String, dynamic>>> allChars() async {
     await _ensure();
     final list = _chars.values.map((e) {
-      final m = (e as Map).cast<String, dynamic>();
-      m['draft'] = _drafts['${m['id']}'] ?? ''; // 草稿单独存储，读取时合并
+      final m = Map<String, dynamic>.from(e as Map);
+      m['draft'] = _drafts['${m['id']}'] ?? ''; // 草稿单独存储，读取时合并（不污染缓存条目）
       return m;
     }).toList();
     list.sort((a, b) {
@@ -236,7 +258,7 @@ class LocalDb {
     await _ensure();
     final v = _chars['$id'];
     if (v is Map) {
-      final m = v.cast<String, dynamic>();
+      final m = Map<String, dynamic>.from(v);
       m['draft'] = _drafts['$id'] ?? '';
       return m;
     }
@@ -247,7 +269,9 @@ class LocalDb {
     await _ensure();
     final v = _chars['$cid'];
     if (v is Map) {
-      v['json'] = jsonEncode({'chat': chat});
+      final s = jsonEncode({'chat': chat});
+      if (v['json'] == s) return;
+      v['json'] = s;
       _scheduleSave();
     }
   }
@@ -256,7 +280,9 @@ class LocalDb {
     await _ensure();
     final v = _chars['$cid'];
     if (v is Map) {
-      v['enabled'] = enabled ? 1 : 0;
+      final val = enabled ? 1 : 0;
+      if (v['enabled'] == val) return;
+      v['enabled'] = val;
       _scheduleSave();
     }
   }
@@ -265,6 +291,7 @@ class LocalDb {
     await _ensure();
     final v = _chars['$cid'];
     if (v is Map) {
+      if (v['last_read_id'] == msgId) return;
       v['last_read_id'] = msgId;
       _scheduleSave();
     }
@@ -275,7 +302,7 @@ class LocalDb {
     final v = _chars['$cid'];
     final lastRead = v is Map ? ((v['last_read_id'] as num?)?.toInt() ?? 0) : 0;
     var n = 0;
-    for (final m in _msgsOf(cid)) {
+    for (final m in _msgsRaw(cid)) {
       final id = (m['id'] as num?)?.toInt() ?? 0;
       if (m['role'] == 'character' && id > lastRead) n++;
     }
@@ -348,7 +375,7 @@ class LocalDb {
   static Future<int> maxId(int cid) async {
     await _ensure();
     var m = 0;
-    for (final x in _msgsOf(cid)) {
+    for (final x in _msgsRaw(cid)) {
       final id = (x['id'] as num?)?.toInt() ?? 0;
       if (id > m) m = id;
     }
@@ -357,7 +384,7 @@ class LocalDb {
 
   static Future<int> countLocal(int cid) async {
     await _ensure();
-    return _msgsOf(cid).length;
+    return _msgsRaw(cid).length;
   }
 
   static Future<void> replaceMessages(int cid, List<Map<String, dynamic>> msgs) async {
@@ -487,7 +514,11 @@ class LocalDb {
   static Future<int> maxGroupId(int gid) async {
     await _ensure();
     var m = 0;
-    for (final x in _gmsgsOf(gid)) {
+    final raw = _gmsgsAll['$gid'];
+    final list = raw is List
+        ? raw.cast<Map<String, dynamic>>()
+        : const <Map<String, dynamic>>[];
+    for (final x in list) {
       final id = (x['id'] as num?)?.toInt() ?? 0;
       if (id > m) m = id;
     }

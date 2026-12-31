@@ -13,7 +13,7 @@ model routing (DeepSeek / Doubao / MiniMax / xAI), an admin console, and server-
 first-class design goals — see [Security & data protection](#security--data-protection).
 
 > This repository is **framework code**: it contains no user data, model keys, signing keys, or third-party art assets.
-> Character personas and prompts are configured by the operator in the admin console.
+> Character personas and prompts are configured by the operator in the admin console (only three short fictional demo chats are included for the offline `DEMO=true` preview).
 
 **All built-in prompts have been compliance-reviewed.** You may modify them for your own use, but you
 must comply with local laws; all consequences of modification and use are borne by the user.
@@ -380,7 +380,7 @@ credential exposure.
 
 ### Administrator login is fail-closed — administrators are locked out too
 
-- Failed admin logins are rate-limited by **source IP: 5 failures / 60 s** and **globally: 20 failures / 60 s**.
+- Failed admin logins are limited by **5 failures per source IP** or **20 failures globally**: reaching either limit locks admin login for **60 s**; failure counters reset after 5 minutes without failed attempts.
 - Once either lock is active, **every login attempt is rejected before the password is checked —
   including a correct admin password and including the administrator account** — until the 60 s lock expires.
   There is no administrator bypass.
@@ -417,7 +417,7 @@ credential exposure.
 - **Security headers**: CSP (`frame-ancestors 'self'`, `connect-src 'self'`, etc.),
   `X-Frame-Options: SAMEORIGIN`, `X-Content-Type-Options: nosniff`,
   `Referrer-Policy: no-referrer`, `Permissions-Policy`, and `Cache-Control: no-store` on admin pages;
-  nginx uses `server_tokens off`.
+  nginx uses `server_tokens off`; the nginx example below also sends HSTS and applies per-IP `limit_req` rate limits.
 - **SSRF guard (`backend/netguard.py`)**: only `http/https`, only global public IPs (blocks loopback,
   private, CGNAT, link-local, IPv4-mapped private, reserved/multicast), redirects revalidated at every
   hop, TCP connection pinned to the validated IP (SNI/certificate validation still uses the original
@@ -485,6 +485,11 @@ chmod 600 secrets.env
 
 > `secrets.env` is passed with `--env-file`; it is never baked into the image. Keep it root-owned
 > with mode `600` and outside the data volume (or otherwise restricted to the operator).
+>
+> The image trusts `X-Forwarded-*` from the nginx reverse proxy (`--forwarded-allow-ips=*`) so
+> Docker port publishing does not break client IP detection or redirect schemes. Keep `-p
+> 127.0.0.1:8001:8001` (or an internal compose network) and let nginx overwrite `X-Forwarded-For`;
+> never expose port `8001` directly.
 
 ### 3. Build and run
 
@@ -507,6 +512,7 @@ docker build -t stories-server .
 
 docker run -d --name stories-server \
   --restart unless-stopped \
+  --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
   -p 127.0.0.1:8001:8001 \
   -v /srv/stories/data:/app/data \
   --env-file ./secrets.env \
@@ -528,6 +534,9 @@ curl -s -H "X-App-Token: <your-app-token>" http://127.0.0.1:8001/api/app_version
 nginx example (replace `example.com`):
 
 ```nginx
+# Per-IP rate limit for the API (excess requests receive 429).
+limit_req_zone $binary_remote_addr zone=stories_api:10m rate=10r/s;
+
 server {
     listen 443 ssl http2;
     server_name example.com;
@@ -536,7 +545,11 @@ server {
     ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
 
-    client_max_body_size 105m;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    limit_req_status 429;
+
+    # Default body limit; upload routes below raise it only where required.
+    client_max_body_size 2m;
     client_body_timeout 30s;
 
     location / {
@@ -551,6 +564,7 @@ server {
 
     location ^~ /api/mini/ {
         client_max_body_size 512k;
+        limit_req zone=stories_api burst=30 nodelay;
         proxy_pass http://127.0.0.1:8001;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
@@ -558,10 +572,57 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
+    # API: 2 MB default body limit + per-IP rate limit
+    location /api/ {
+        client_max_body_size 2m;
+        limit_req zone=stories_api burst=30 nodelay;
+        proxy_pass http://127.0.0.1:8001;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+    }
+
+    # Large upload routes: allow deeper bodies only on the specific endpoints
+    location ~ ^/api/(favorites/upload|music/upload|moments/post)$ {
+        client_max_body_size 105m;
+        limit_req zone=stories_api burst=10 nodelay;
+        proxy_pass http://127.0.0.1:8001;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+    }
+
+    location ~ ^/api/(chat/send_video|group/send_video)$ {
+        client_max_body_size 55m;
+        limit_req zone=stories_api burst=10 nodelay;
+        proxy_pass http://127.0.0.1:8001;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+    }
+
+    location ~ ^/api/(character/avatar|chat/send_image|chat/voice|group/send_image|kb/upload)$ {
+        client_max_body_size 12m;
+        limit_req zone=stories_api burst=20 nodelay;
+        proxy_pass http://127.0.0.1:8001;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+    }
+
     # extra Basic auth layer for the admin console
     location /admin {
         auth_basic "admin";
         auth_basic_user_file /etc/nginx/.htpasswd;
+        client_max_body_size 15m;
         proxy_pass http://127.0.0.1:8001;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
@@ -582,6 +643,12 @@ server {
     }
 }
 ```
+The example enables **HSTS**, per-IP **`limit_req`** rate limiting (`429` on excess), and a **2 MB default
+body limit for `/api/`** with larger limits only on the upload routes. The `Dockerfile` starts uvicorn
+with `--forwarded-allow-ips=*` so `X-Forwarded-*` from nginx works through Docker port publishing; keep
+port `8001` bound to `127.0.0.1` (or an internal compose network), overwrite `X-Forwarded-For` with
+`$remote_addr`, and never expose port `8001` publicly — otherwise admin login per-IP rate limiting and
+the `/admin` redirect scheme will be wrong.
 
 Issue a certificate:
 
@@ -605,7 +672,15 @@ flutter build apk --release \
 
 Output: `build/app/outputs/flutter-apk/app-release.apk`. The token inside an APK can be extracted — only install it on trusted devices and never share APKs carrying a token.
 
-Drop the APK into the server's `uploads/` directory and it is served at `/uploads/Stories.apk` for in-app updates.
+For in-app updates, place the APK at `<data>/uploads/Stories.apk` (served as `/uploads/Stories.apk`) and
+write `<data>/app_version.json` so `GET /api/app_version` advertises it:
+
+```json
+{"version": "1.0.1", "notes": "Release notes shown in the update dialog", "apk": "/uploads/Stories.apk", "sha256": "<apk sha256>", "size": 12345678}
+```
+
+The client compares `version` with its built-in version, downloads `apk`, and verifies `size` plus
+`sha256` (or `md5`) before installing; if both hashes are missing it refuses to install.
 
 ### 6. Upgrade and rollback
 
@@ -618,12 +693,14 @@ git pull
 docker build -t stories-server:new .
 docker stop stories-server && docker rm stories-server
 docker run -d --name stories-server --restart unless-stopped \
+  --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
   -p 127.0.0.1:8001:8001 -v /srv/stories/data:/app/data \
   --env-file ./secrets.env stories-server:new
 
 # rollback: switch back to the old tag (stop/remove the current container first)
 docker stop stories-server && docker rm stories-server
 docker run -d --name stories-server --restart unless-stopped \
+  --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
   -p 127.0.0.1:8001:8001 -v /srv/stories/data:/app/data \
   --env-file ./secrets.env stories-server:old
 ```
@@ -642,7 +719,7 @@ Schema migrations run automatically at startup and are additive (new columns/tab
 | Single volume | Database, media, vectors, and uploads all live on the mounted volume; the container can be rebuilt anytime |
 | Non-root runtime | Image runs as UID/GID `10001`; `/srv/stories/data` must be owned by `10001:10001` |
 | Fail-fast startup | The service refuses to start without `STORIES_APP_TOKEN` — it never runs unauthenticated |
-| Fail-closed admin lock | Single-IP (5/60s) and global (20/60s) login locks reject **everyone, including administrators with the correct password**, until the 60s lock expires; deliberate data-security choice |
+| Fail-closed admin lock | 5 failures from one IP or 20 globally trigger a 60 s login lock (counters reset after 5 min without failures); the lock rejects **everyone, including administrators with the correct password**; deliberate data-security choice |
 | Scoped credentials | Media tickets (12h) reach only `/media/` and `/uploads/`; each mini app needs its own `mini:<app>` ticket; admin tokens live 12h in `sessionStorage` and never enter URLs |
 | Secrets at rest | `secrets.env` is `--env-file` only; token secrets are generated with mode `600`; `ANYSEARCH_API_KEY` and cloud AK/SK are read only from env/secret files and never echoed/persisted to SQLite |
 | Schema migrations | `ALTER TABLE` / table creation on startup; old databases upgrade in place |
@@ -760,23 +837,32 @@ python test_security_vulns.py # Host / login-lock / header regressions
 python test_security_hardening.py # scoped tickets, voice, deep JSON, image structure, SSRF...
 python test_memory.py         # memory system
 python test_memory_regressions.py # memory/KB regression cases
-python test_media.py          # media (offline stubs by default; RUN_MEDIA_API=1 for live calls)
+python test_media.py          # media + local ffmpeg/ASR transcode test (offline; RUN_MEDIA_API=1 for live APIs)
 python test_logging.py        # logging (including secret redaction)
 python test_mailer.py         # email notification (offline)
 python test_admin.py          # admin API
 python test_full_chain.py     # end-to-end flows
 python test_world_graph.py    # AI location graph/movement
-python test_voice_image.py    # live TTS/image paths (requires real external APIs)
+python test_audit_fixes.py    # data/media/memory/HTTP connection-pool audit regressions (offline)
+python test_voice_image.py    # voice pipeline (offline by default; RUN_LIVE_AI=1 for live vision calls)
 
 # Flutter client tests (from the repository root)
 cd ../app
 flutter test
+flutter test --dart-define=API_BASE=https://example.com
 ```
 
-CI runs twelve offline backend scripts: `test_smoke.py`, `test_security.py`, `test_security_vulns.py`,
+Backend dependencies are single-sourced in `backend/requirements.txt` (runtime + test client `httpx` +
+`imageio-ffmpeg`); `backend/requirements-dev.txt` references it for development tooling, and the
+`Dockerfile` installs `requirements.txt` directly so CI, Dependabot, and production never drift.
+
+CI runs fourteen offline backend scripts (`test_smoke.py`, `test_security.py`, `test_security_vulns.py`,
 `test_security_hardening.py`, `test_memory.py`, `test_memory_regressions.py`, `test_world_graph.py`,
-`test_media.py`, `test_logging.py`, `test_mailer.py`, `test_admin.py`, and `test_full_chain.py`,
-plus a Flutter client job (`flutter pub get`, `flutter analyze`, `flutter test`). Tests use temporary
+`test_media.py`, `test_logging.py`, `test_mailer.py`, `test_admin.py`, `test_full_chain.py`,
+`test_audit_fixes.py`, and `test_voice_image.py`), builds the Docker image and verifies non-root user,
+`ffmpeg` symlink, real m4a → WAV transcode inside it, and the `/admin` redirect scheme through a
+published container port with `X-Forwarded-Proto: https`, plus a Flutter client job
+(`flutter pub get`, `flutter analyze`, `flutter test` with and without `API_BASE`). Tests use temporary
 data directories and never touch production data.
 `test_media.py` is offline by default; set `RUN_MEDIA_API=1` to hit the real image/TTS APIs.
 It covers speech-transcription chunking, DeepSeek `/v1/tools/asr` multipart requests, error/key
@@ -810,15 +896,15 @@ page lists the main runtime components.
 | [webview_flutter](https://github.com/flutter/packages) | BSD-3-Clause | Mini-app WebView container |
 | [shared_preferences](https://github.com/flutter/packages) | BSD-3-Clause | Local key-value storage |
 | [path_provider](https://github.com/flutter/packages) | BSD-3-Clause | App sandbox directories |
-| [path](https://github.com/dart-lang/path) | BSD-3-Clause | Path handling |
+| [path](https://github.com/dart-lang/core/tree/main/pkgs/path) | BSD-3-Clause | Path handling |
 | [http](https://github.com/dart-lang/http) | BSD-3-Clause | HTTP client |
-| [crypto](https://github.com/dart-lang/crypto) | BSD-3-Clause | Hashing (file checksums) |
-| [convert](https://github.com/dart-lang/convert) | BSD-3-Clause | Encoders/decoders |
+| [crypto](https://github.com/dart-lang/core/tree/main/pkgs/crypto) | BSD-3-Clause | Hashing (file checksums) |
+| [convert](https://github.com/dart-lang/core/tree/main/pkgs/convert) | BSD-3-Clause | Encoders/decoders |
 | [image_picker](https://github.com/flutter/packages) | Apache-2.0 | System camera/gallery (fallback) |
-| [file_picker](https://github.com/miguelpruivo/flutter_file_picker) | MIT | File picking |
-| [open_filex](https://github.com/crazecoder/open_file) | MIT | Open downloaded APKs/files |
+| [file_picker](https://github.com/vicajilau/flutter_file_picker) | MIT | File picking |
+| [open_filex](https://github.com/javaherisaber/open_file) | MIT | Open downloaded APKs/files |
 | [qr_flutter](https://github.com/theyakka/qr.flutter) / [qr](https://github.com/kevmoo/qr.dart) | BSD-3-Clause / Apache-2.0 | QR codes |
-| [cupertino_icons](https://github.com/flutter/cupertino_icons) | MIT | iOS-style icons |
+| [cupertino_icons](https://github.com/flutter/packages/tree/main/third_party/packages/cupertino_icons) | MIT | iOS-style icons |
 | [flutter_launcher_icons](https://github.com/fluttercommunity/flutter_launcher_icons) (dev) | MIT | Launcher icon generation |
 | [flutter_lints](https://github.com/flutter/packages) (dev) | BSD-3-Clause | Lint rules |
 | Material Icons | Apache-2.0 | Icon font |
@@ -834,16 +920,17 @@ page lists the main runtime components.
 | Component | License | Purpose |
 |---|---|---|
 | [FastAPI](https://github.com/fastapi/fastapi) | MIT | Web framework |
-| [Uvicorn](https://github.com/encode/uvicorn) | BSD-3-Clause | ASGI server |
+| [Uvicorn](https://github.com/Kludex/uvicorn) | BSD-3-Clause | ASGI server |
+| [Starlette](https://github.com/Kludex/starlette) | BSD-3-Clause | ASGI toolkit underlying FastAPI |
 | [Pydantic](https://github.com/pydantic/pydantic) | MIT | Request/response models |
 | [python-multipart](https://github.com/Kludex/python-multipart) | Apache-2.0 | Form and upload parsing |
 | [NumPy](https://github.com/numpy/numpy) | BSD-3-Clause | Vector storage and cosine similarity |
 | [httpx](https://github.com/encode/httpx) | BSD-3-Clause | HTTP client (also used by tests) |
 | [opencc-python-reimplemented](https://github.com/yichen0831/opencc-python) | Apache-2.0 | Simplified/Traditional Chinese conversion (Python port of OpenCC) |
 
-The Docker image also installs `imageio-ffmpeg` (a Python wrapper that bundles a static FFmpeg
-binary) for voice transcription/transcoding; FFmpeg itself is LGPL/GPL depending on the enabled
-codecs in that build.
+The Docker image also installs [`imageio-ffmpeg`](https://github.com/imageio/imageio-ffmpeg)
+(BSD-2-Clause, a Python wrapper that bundles a static FFmpeg binary) for voice transcription/transcoding;
+FFmpeg itself is LGPL/GPL depending on the enabled codecs in that build.
 
 ### Third-party services (not open source)
 
@@ -857,6 +944,8 @@ Using them means accepting their terms and paying their fees.
 | Alibaba Cloud DashScope | Text embeddings, rerank, SystemOne decision fallback |
 | MiniMax | TTS, video generation |
 | anysearch (optional) | Fallback web-search channel |
+| OpenCode Zen Go (optional; default AI-location judge) | AI-location travel decision model (`WORLD_GRAPH_*`) |
+| Open-Meteo (free, no key required) | Weather mini-app geocoding and forecast |
 | Alibaba Cloud SMS / billing APIs (optional) | Mini-app balance queries |
 
 ### Design references
@@ -876,12 +965,13 @@ code, images, or audio is used.
 
 - Single machine, single process — no horizontal scaling (SQLite + in-process queue)
 - The admin console uses one shared password, not multi-user accounts. Login is **fail-closed**: after
-  5 failed attempts from one IP or 20 globally within 60 s, even the administrator with the correct
-  password is locked out until the 60 s lock expires — chosen for data security (see
+  5 failed attempts from one IP or 20 globally, admin login is locked for 60 s (failure counters reset
+  after 5 minutes without failures), so even the administrator with the correct password is locked out
+  until the lock expires — chosen for data security (see
   [Security & data protection](#security--data-protection))
 - No built-in TLS — put nginx/Caddy in front
 - Model providers require your own keys, and you pay for usage
-- No character personas or assets are bundled; create your own
+- No production character personas are bundled (only three fictional sample chats for the offline `DEMO=true` preview); create your own
 
 ---
 
@@ -917,6 +1007,7 @@ This repository provides a **framework** only; it ships no character prompts, pe
 |---|---|---|
 | Reminder plugin | **Prompts and keywords are empty; the feature is disabled** | Fill in the judge prompt, reminder prompt, and keywords under "Settings → Reminder"; if any is empty, nothing is injected into the model |
 | Character personas, knowledge base, corpora | **Empty** | Created and imported by the operator |
+| Demo mode (`--dart-define=DEMO=true`) | 3 short fictional sample chats in `app/lib/demo_data.dart` | Offline UI preview only — no backend connection and no real user data |
 | Built-in mini games / mini apps | Neutral | Ledger, todo, anniversaries, radio, weather, balance |
 
 **Why empty by default**: prompts are business content and vary widely between use cases, so they are

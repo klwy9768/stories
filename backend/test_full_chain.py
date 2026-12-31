@@ -20,6 +20,10 @@ os.environ["STORIES_DATA_DIR"] = TEST_DATA
 os.environ["STORIES_ALLOW_NO_AUTH"] = "1"
 os.environ["ADMIN_PASSWORD"] = "test-pass"
 os.environ["STORIES_NO_WAKE_LOOP"] = "1"
+# 与生产一致统一时区：否则 UTC runner 的 date.today() 与业务 UTC+8“今天”跨日不一致
+os.environ["TZ"] = "Asia/Shanghai"
+if hasattr(time, "tzset"):
+    time.tzset()
 
 sys.path.insert(0, _BACKEND)
 
@@ -193,6 +197,14 @@ try:
     check("群成员变更（移除一人）", len(d["members"]) == 1, str(d["members"])[:60])
 
     print("[B2] 主动发言节流")
+    # 等前一段群接话/互聊后台线程完全收尾：否则它们迟到的消息会刷新“最后消息时间”，
+    # 使下面的 _group_tick 因 idle 不足 120s 偶发跳过（CI 偶发失败根因）
+    _gwait = time.time() + 20
+    while time.time() < _gwait:
+        with main._group_state_lock:
+            if not main._group_workers and not main._group_pending:
+                break
+        time.sleep(0.15)
     _auto_before = main.db.group_last_auto_ts(gid)
     main._group_tick()
     check("刚聊过不触发主动发言", main.db.group_last_auto_ts(gid) == _auto_before)
@@ -204,6 +216,11 @@ try:
     orig_choice = main.random.choice
     main.random.random = lambda: 0.0
     main.random.choice = lambda seq: seq[0]
+    orig_lnow = main._wake_local_now
+    _noon_t = time.struct_time((2026, 12, 31, 12, 0, 0, 3, 365, -1))
+    main._wake_local_now = lambda cfg=None: _noon_t  # 避开 00:00~07:00 夜间免打扰窗口（测试与真实钟点无关）
+    main._group_revive_roll.pop(gid, None)
+    main._group_speak_eval.pop(gid, None)
     try:
         main._group_tick()
         check("安静期到点触发主动发言（已记账）", main.db.group_last_auto_ts(gid) > 0)
@@ -211,6 +228,7 @@ try:
         d = c.get(f"/api/group/messages?gid={gid}&after_id=0").json()
         check("主动发言已入库", any(m["role"] == "character" for m in d["messages"]))
     finally:
+        main._wake_local_now = orig_lnow
         main.random.random = orig_rand
         main.random.choice = orig_choice
 

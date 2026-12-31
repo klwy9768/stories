@@ -60,6 +60,7 @@ class _OfficialPageState extends State<OfficialPage> with WidgetsBindingObserver
         ],
       ),
     );
+    c.dispose();
     if (v != null && v.isNotEmpty) {
       await Api.saveBase(v);
       if (mounted) {
@@ -85,6 +86,7 @@ class _OfficialPageState extends State<OfficialPage> with WidgetsBindingObserver
         ],
       ),
     );
+    c.dispose();
     if (v != null && v.isNotEmpty) {
       await Api.saveToken(v);
       if (mounted) {

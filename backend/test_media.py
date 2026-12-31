@@ -364,6 +364,54 @@ with _wave.open(_8bit_wav, "wb") as _wf:
     _wf.writeframes(b"\x00" * 1000)
 check("8-bit WAV 不送 ASR", media._asr_direct_wav_chunks(_8bit_wav) is None)
 
+print("\n[ffmpeg 实测] 真实 ffmpeg 编码 m4a → _asr_chunks 转码 16k/16bit/单声道")
+import math as _math
+import struct as _struct
+import subprocess as _sp
+
+_ff = media._asr_ffmpeg_bin()
+check("ffmpeg 二进制可用（ffmpeg 或 imageio-ffmpeg wheel 自带二进制）", bool(_ff), str(_ff))
+if _ff:
+    _src44 = os.path.join(TEST_DATA, "tone_44k_stereo.wav")
+    _m4a = os.path.join(TEST_DATA, "tone.m4a")
+    _sr = 44100
+    _frames = bytearray()
+    for _i in range(int(_sr * 1.2)):
+        _v = int(12000 * _math.sin(2 * _math.pi * 440 * _i / _sr))
+        _frames += _struct.pack("<hh", _v, _v)  # 立体声 44.1kHz → 验证重采样与混单声道
+    with _wave.open(_src44, "wb") as _wf:
+        _wf.setnchannels(2)
+        _wf.setsampwidth(2)
+        _wf.setframerate(_sr)
+        _wf.writeframes(bytes(_frames))
+    _enc = _sp.run([_ff, "-hide_banner", "-loglevel", "error", "-y", "-i", _src44, "-c:a", "aac", _m4a],
+                   capture_output=True, timeout=30)
+    check("ffmpeg 生成测试 m4a 成功", _enc.returncode == 0 and os.path.getsize(_m4a) > 0)
+    _chunks = media._asr_chunks(_m4a)
+    _params_ok = False
+    if _chunks:
+        _params_ok = True
+        for _cb in _chunks:
+            try:
+                with _wave.open(io.BytesIO(_cb), "rb") as _wf2:
+                    if (_wf2.getframerate(), _wf2.getsampwidth(), _wf2.getnchannels()) != (16000, 2, 1):
+                        _params_ok = False
+            except Exception:
+                _params_ok = False
+    check("m4a 经 _asr_chunks 产出 16kHz/16bit/单声道 WAV 块", bool(_chunks) and _params_ok)
+# 验证无 PATH ffmpeg 时的 imageio-ffmpeg 回退（非 Docker pip install 场景）
+_orig_env_ff = os.environ.pop("STORIES_FFMPEG", None)
+_orig_which = media.shutil.which
+try:
+    media.shutil.which = lambda name: None
+    _ff_fallback = media._asr_ffmpeg_bin()
+finally:
+    media.shutil.which = _orig_which
+    if _orig_env_ff is not None:
+        os.environ["STORIES_FFMPEG"] = _orig_env_ff
+check("PATH 无 ffmpeg 时回退到 imageio_ffmpeg.get_ffmpeg_exe()",
+      bool(_ff_fallback) and os.path.exists(_ff_fallback), str(_ff_fallback))
+
 print("\n" + "=" * 60)
 print("结果：%d 通过，%d 失败" % (ok, fail))
 

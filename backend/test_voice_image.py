@@ -58,48 +58,50 @@ def check(name, cond, detail=""):
         print(f"  [FAIL] {name}" + (f" | {detail}" if detail else ""))
 
 print("=" * 60)
-print("[1] 语音消息管线（模拟 AI 决定发语音）")
+print("[1] 语音消息管线（段级语音混发管线，模拟 AI 回复 + 假 TTS）")
 cid = db.create_character({"name": "小语", "fields": {"nickname": "你"}, "greeting": "嗨"})
 db.update_chat(cid, voice_enabled=1, sticker_enabled=0)
+_kw = (main._seg_cfg()["keywords"] or ["晚安"])[0]
+_reply_v = f"{_kw}，想你"
 orig = ai.generate_reply
+orig_split = ai.split_segments
 orig_tts = media.tts_minimax
-media.tts_minimax = lambda text: {"url": "/media/audio/test_voice.mp3", "duration": 3}
+# 当前语音由段级混发管线决定（不读 result['voice']）：关键词短段 + 语音开关 + 额度预留 → 合成语音分段
+media.tts_minimax = lambda text, context=None: {"url": "/media/audio/test_voice.mp3", "duration": 3}
+ai.split_segments = lambda text: [_reply_v]
 ai.generate_reply = lambda character, chat, history, user_text, image_path=None, extra="", audio_path=None: {
-    "reply": "晚安，今天也很想你。", "photo_prompt": "", "voice": True, "sticker": None
+    "reply": _reply_v, "photo_prompt": "", "voice": False, "sticker": None
 }
 try:
     db.add_message(cid, "user", "text", "晚安")
     db.add_pending(cid, "晚安", kind="reply", ts=time.time() - 1)
     main._process_pending(cid)
+    # _process_pending 只处理本次到期快照：回复任务把 voice 分段入队后，再推一次到期时间并同步投递
+    db.get_conn().execute("UPDATE pending_tasks SET ts=? WHERE character_id=?", (time.time() - 1, cid))
+    db.get_conn().commit()
+    main._process_pending(cid)
     msgs = db.get_messages(cid)
     voice = [m for m in msgs if m["kind"] == "voice"]
-    check("语音消息已生成", len(voice) == 1 and voice[0]["media_url"].startswith("/media/audio/"), str(voice[-1] if voice else None)[:110])
+    check("段级语音管线生成并投递语音消息", len(voice) >= 1 and voice[0]["media_url"].startswith("/media/audio/"), str(voice[-1] if voice else None)[:110])
 finally:
     ai.generate_reply = orig
+    ai.split_segments = orig_split
     media.tts_minimax = orig_tts
 
-print("\n[2] 用户发图 → 多模态识别（真实调用）")
-# 不再依赖 test_media.py 的产物：找不到就自己生成一张测试图。
-# 原实现 images 为空时 img_path=None，多模态分支根本不会执行（用例静默空转）
-os.makedirs(os.path.join(TEST_DATA, "media", "user"), exist_ok=True)
-img_path = os.path.join(TEST_DATA, "media", "user", "user_test.png")
-photos = glob.glob(os.path.join(_BACKEND, "_test_media", "media", "photos", "*.png"))
-if photos:
-    shutil.copy(photos[0], img_path)
+if os.environ.get("RUN_LIVE_AI") == "1":
+    print("\n[2] 用户发图 → 多模态识别（真实调用，RUN_LIVE_AI=1 启用）")
+    os.makedirs(os.path.join(TEST_DATA, "media", "user"), exist_ok=True)
+    img_path = os.path.join(TEST_DATA, "media", "user", "user_test.png")
+    _make_test_png(img_path)
+    chat = db.get_chat(cid)
+    char = db.get_character(cid)
+    history = db.get_recent_messages(cid, 10)
+    t0 = time.time()
+    result = ai.generate_reply(char, chat, history, "你看我拍的这张图，好看吗？", img_path)
+    check("发图后 AI 回复非空", bool(result.get("reply")), f"{result.get('reply','')[:50]} ({time.time()-t0:.1f}s)")
+    check("回复不是兜底文案", "没有回复" not in result.get("reply", ""))
 else:
-    try:
-        _make_test_png(img_path)
-        print("  （未找到 test_media 产物，已生成内置测试图）")
-    except Exception as e:
-        img_path = None
-        print("  （生成测试图失败：%s）" % e)
-chat = db.get_chat(cid)
-char = db.get_character(cid)
-history = db.get_recent_messages(cid, 10)
-t0 = time.time()
-result = ai.generate_reply(char, chat, history, "你看我拍的这张图，好看吗？", img_path)
-check("发图后 AI 回复非空", bool(result.get("reply")), f"{result.get('reply','')[:50]} ({time.time()-t0:.1f}s)")
-check("回复不是兜底文案", "没有回复" not in result.get("reply", ""))
+    print("\n[2] 用户发图真实多模态调用默认跳过（离线/CI 模式；本地设 RUN_LIVE_AI=1 才调用付费模型）")
 
 print("\n" + "=" * 60)
 print(f"结果：{ok} 通过，{fail} 失败")

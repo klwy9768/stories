@@ -5,6 +5,8 @@ import 'dart:math';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'util.dart';
+
 /// 个人资料（单用户应用：存本机 SharedPreferences，不上传服务器）
 class UserProfile {
   String name;
@@ -89,27 +91,32 @@ class UserProfile {
     } catch (_) {}
   }
 
-  /// 把选中的头像图片复制到应用目录，返回 file:// 路径
+  /// 把选中的头像图片规整为 JPEG 并复制到应用目录（带时间戳文件名，避开 FileImage 路径缓存），返回 file:// 路径
   Future<String> setAvatarFromFile(File src) async {
     final dir = await getApplicationDocumentsDirectory();
-    final dot = src.path.lastIndexOf('.');
-    final ext = dot >= 0 ? src.path.substring(dot) : '.jpg';
-    final dst = File('${dir.path}/profile_avatar$ext');
-    // 清掉旧头像文件（扩展名可能不同，避免留下孤儿文件）
+    // 系统解码转 JPEG（HEIC 等 Flutter 解不了的格式也能用；头像限 1024 足够），失败退回原文件
+    final conv = await nativeToJpeg(src, maxDim: 1024);
+    final toCopy = conv ?? src;
+    final dot = toCopy.path.lastIndexOf('.');
+    final ext = conv != null
+        ? '.jpg'
+        : (dot >= 0 ? toCopy.path.substring(dot) : '.jpg');
+    // 文件名每次唯一：路径不变会命中 Flutter ImageCache（key 只看 path），导致换头像仍显示旧图
+    final dstName =
+        'profile_avatar_${DateTime.now().millisecondsSinceEpoch}$ext';
+    final dst = File('${dir.path}${Platform.pathSeparator}$dstName');
+    await toCopy.copy(dst.path);
+    // 写入成功后再清旧头像文件，避免中途失败把头像弄丢
     try {
       await for (final f in dir.list()) {
         final n = f.path.split(Platform.pathSeparator).last;
-        if (n.startsWith('profile_avatar') && n != 'profile_avatar$ext') {
+        if (n.startsWith('profile_avatar') && f.path != dst.path) {
           try {
             await f.delete();
           } catch (_) {}
         }
       }
     } catch (_) {}
-    if (await dst.exists()) {
-      await dst.delete();
-    }
-    await src.copy(dst.path);
     avatar = 'file://${dst.path}';
     await save();
     return avatar;

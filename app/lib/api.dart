@@ -24,21 +24,26 @@ String urlTicket = '';
 double urlTicketExp = 0;
 
 class Api {
+  // 常驻 HTTP Client：复用底层 HttpClient 的 keep-alive 连接池，
+  // 避免每次轮询/请求都新建 Client 重做 DNS+TCP+TLS 握手（后台 isolate 也有各自常驻 client）。
+  // 下载 APK / 大文件仍使用独立临时 Client，完成后立即 close。
+  static final http.Client _client = http.Client();
 
   static Future<void> loadBase() async {
+    final p = await SharedPreferences.getInstance();
     if (kEnvApiBase.isNotEmpty) {
       apiBase = migrateBase(kEnvApiBase);
       // 持久化，供后台服务 isolate 与日志上报使用同一服务器地址
       try {
-        final p = await SharedPreferences.getInstance();
         await p.setString('api_base', apiBase);
       } catch (_) {}
-      await ensureUrlTicket();
-      return;
+    } else {
+      final v = p.getString('api_base');
+      if (v != null && v.isNotEmpty) apiBase = migrateBase(v);
     }
-    final p = await SharedPreferences.getInstance();
-    final v = p.getString('api_base');
-    if (v != null && v.isNotEmpty) apiBase = migrateBase(v);
+    Log.baseUrl = apiBase;
+    // 无论 apiBase 来自编译参数还是 prefs，都要统一读取用户在「官方」页保存的 app_token，
+    // 否则编译包重启后回退内置令牌，而后台 isolate 继续用 prefs 里的自定义令牌（两边令牌分裂）。
     final t = p.getString('app_token');
     if (t != null && t.isNotEmpty) {
       if (t == kOldToken) {
@@ -62,7 +67,7 @@ class Api {
   /// 拉取新的 URL 票据（服务端 12 小时有效）
   static Future<void> refreshUrlTicket() async {
     try {
-      final r = await http
+      final r = await _client
           .get(Uri.parse('$apiBase/api/ticket'), headers: {'X-App-Token': appToken})
           .timeout(const Duration(seconds: 20));
       if (r.statusCode < 200 || r.statusCode >= 300) return;
@@ -85,7 +90,7 @@ class Api {
   static Future<String> ticketForScope(String scope) async {
     try {
       final q = scope.isEmpty ? '' : '?scope=${Uri.encodeQueryComponent(scope)}';
-      final r = await http
+      final r = await _client
           .get(Uri.parse('$apiBase/api/ticket$q'), headers: {'X-App-Token': appToken})
           .timeout(const Duration(seconds: 20));
       if (r.statusCode < 200 || r.statusCode >= 300) return '';
@@ -104,7 +109,7 @@ class Api {
 
   static Future<Map<String, dynamic>> _get(String path, {int timeout = 90}) async {
     try {
-      final r = await http
+      final r = await _client
           .get(Uri.parse('$apiBase$path'), headers: {'X-App-Token': appToken})
           .timeout(Duration(seconds: timeout));
       if (r.statusCode < 200 || r.statusCode >= 300) {
@@ -119,7 +124,7 @@ class Api {
 
   static Future<Map<String, dynamic>> _post(String path, [Map? body]) async {
     try {
-      final r = await http
+      final r = await _client
           .post(Uri.parse('$apiBase$path'), headers: _headers, body: json.encode(body ?? {}))
           .timeout(const Duration(seconds: 90));
       if (r.statusCode < 200 || r.statusCode >= 300) {
@@ -141,7 +146,7 @@ class Api {
       if (file != null) {
         req.files.add(await http.MultipartFile.fromPath(fileField, file.path));
       }
-      final streamed = await req.send().timeout(const Duration(seconds: 180));
+      final streamed = await _client.send(req).timeout(const Duration(seconds: 180));
       final r = await http.Response.fromStream(streamed);
       if (r.statusCode < 200 || r.statusCode >= 300) {
         throw HttpException('UPLOAD $path -> HTTP ${r.statusCode}', uri: Uri.parse('$apiBase$path'));
@@ -241,7 +246,7 @@ class Api {
       for (final f in files) {
         req.files.add(await http.MultipartFile.fromPath(field, f.path));
       }
-      final streamed = await req.send().timeout(const Duration(seconds: 600));
+      final streamed = await _client.send(req).timeout(const Duration(seconds: 600));
       final r = await http.Response.fromStream(streamed);
       if (r.statusCode < 200 || r.statusCode >= 300) {
         throw HttpException('UPLOAD $path -> HTTP ${r.statusCode}', uri: Uri.parse('$apiBase$path'));
@@ -302,7 +307,7 @@ class Api {
       for (final f in files.take(9)) {
         req.files.add(await http.MultipartFile.fromPath('files', f.path));
       }
-      final streamed = await req.send().timeout(const Duration(seconds: 180));
+      final streamed = await _client.send(req).timeout(const Duration(seconds: 180));
       final r = await http.Response.fromStream(streamed);
       if (r.statusCode < 200 || r.statusCode >= 300) {
         throw HttpException('POST /api/moments/post -> HTTP ${r.statusCode}',

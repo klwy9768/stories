@@ -29,8 +29,10 @@ VIDEO_DIR = os.path.join(MEDIA_DIR, "videos")
 USER_DIR = os.path.join(MEDIA_DIR, "user")
 UPLOAD_VIDEO_DIR = os.path.join(MEDIA_DIR, "video")      # 用户上传视频（单数目录，与 AI 生成的 videos 区分）
 MOMENTS_DIR = os.path.join(MEDIA_DIR, "moments")         # 朋友圈图片/视频
-FAVORITE_DIR = os.path.join(DATA_DIR, "uploads", "favorites")
-MUSIC_DIR = os.path.join(DATA_DIR, "uploads", "music")
+FAVORITE_DIR = os.path.join(MEDIA_DIR, "favorites")     # 与 main.py 收藏上传目录一致（URL /media/favorites/...）
+MUSIC_DIR = os.path.join(MEDIA_DIR, "music")             # 与 main.py 音乐上传目录一致（URL /media/music/...）
+NEWS_DIR = os.path.join(MEDIA_DIR, "news")               # 与 news.py 一致
+NEWS_VIDEO_DIR = os.path.join(NEWS_DIR, "videos")
 
 # ===== MiniMax 音色克隆（统一使用）=====
 MINIMAX_API_KEY = secrets_cfg.get("MINIMAX_API_KEY")
@@ -734,7 +736,15 @@ _ASR_WAV_RATES = {8000, 16000, 22050, 24000, 32000, 44100, 48000}
 
 
 def _asr_ffmpeg_bin() -> str:
-    return os.environ.get("STORIES_FFMPEG") or shutil.which("ffmpeg") or ""
+    p = os.environ.get("STORIES_FFMPEG") or shutil.which("ffmpeg")
+    if p:
+        return p
+    # 非 Docker 环境只 pip install requirements.txt 而未建 /usr/local/bin/ffmpeg 软链时也能直接用 wheel 自带二进制
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe() or ""
+    except Exception:
+        return ""
 
 
 def _asr_ffmpeg_to_wav(src: str, dst: str) -> bool:
@@ -881,51 +891,87 @@ def save_user_audio(data: bytes, ext: str = ".m4a") -> str:
 
 
 def cleanup_generated(days: int = 30) -> int:
-    """删除过期且未被任何数据引用的生成媒体（audio/photos/videos）。返回删除数量。
-    安全规则：仅当文件不被 messages/favorites/news/收藏等任何记录引用、且超过保留天数才删除。"""
+    """删除过期且未被任何数据引用的媒体文件。返回删除数量。
+
+    Fail-closed 安全规则：引用查询放在同一读事务中，任意一条 SQL 失败立即中止返回 0，
+    绝不带着残缺引用表进入删除循环（旧实现 except: pass 后继续删，DB 抖动时会批量误删仍在用的媒体）。
+    """
     import db as _db
     cutoff = _time.time() - max(1, int(days)) * 86400
-    refs = set()
+    refs_urls = set()
+    refs_base = set()
+
+    def _add_ref(v):
+        v = str(v or "").strip()
+        if not v:
+            return
+        p = v.split("?", 1)[0]
+        refs_urls.add(p)
+        refs_base.add(os.path.basename(p))
+
     try:
         conn = _db.get_conn()
-        for sql in (
-            "SELECT media_url FROM messages WHERE media_url IS NOT NULL AND media_url != ''",
-            "SELECT media_url FROM group_messages WHERE media_url IS NOT NULL AND media_url != ''",
-            "SELECT url FROM favorites WHERE url IS NOT NULL AND url != ''",
-            "SELECT url FROM music WHERE url IS NOT NULL AND url != ''",
-            "SELECT image FROM news WHERE image IS NOT NULL AND image != ''",
-            "SELECT video FROM news WHERE video IS NOT NULL AND video != ''",
-        ):
-            try:
-                for r in conn.execute(sql).fetchall():
-                    v = str(r[0] or "")
-                    if v:
-                        refs.add(os.path.basename(v))
-            except Exception:
-                pass
-        # 朋友圈图片是 JSON 数组，需单独解析（否则动态里的媒体会被当"无引用"误删）
+        started_tx = not conn.in_transaction
+        if started_tx:
+            conn.execute("BEGIN")
         try:
+            for sql in (
+                "SELECT media_url FROM messages WHERE media_url IS NOT NULL AND media_url != ''",
+                "SELECT media_url FROM group_messages WHERE media_url IS NOT NULL AND media_url != ''",
+                "SELECT url FROM favorites WHERE url IS NOT NULL AND url != ''",
+                "SELECT url FROM music WHERE url IS NOT NULL AND url != ''",
+                "SELECT image FROM news WHERE image IS NOT NULL AND image != ''",
+                "SELECT video FROM news WHERE video IS NOT NULL AND video != ''",
+                "SELECT avatar FROM characters WHERE avatar IS NOT NULL AND avatar != ''",
+                "SELECT background FROM chats WHERE background IS NOT NULL AND background != ''",
+                "SELECT file FROM stickers WHERE file IS NOT NULL AND file != ''",
+                "SELECT file FROM backgrounds WHERE file IS NOT NULL AND file != ''",
+            ):
+                for r in conn.execute(sql).fetchall():
+                    _add_ref(r[0])
             for r in conn.execute("SELECT images FROM moments WHERE images IS NOT NULL AND images != ''").fetchall():
+                raw = str(r[0] or "").strip()
                 try:
-                    for u in json.loads(r[0] or "[]"):
-                        v = str(u or "")
-                        if v:
-                            refs.add(os.path.basename(v))
+                    arr = json.loads(raw or "[]")
+                    if not isinstance(arr, list):
+                        arr = [raw]
+                except Exception:
+                    arr = [raw]
+                for u in arr:
+                    _add_ref(u)
+            if started_tx and conn.in_transaction:
+                conn.execute("COMMIT")
+        except Exception:
+            if started_tx:
+                try:
+                    conn.execute("ROLLBACK")
                 except Exception:
                     pass
-        except Exception:
-            pass
-    except Exception:
-        pass
+            raise
+    except Exception as e:
+        _log(f"[media] 引用查询失败，本次跳过媒体清理（保护现有文件）: {e}", level="WARNING")
+        return 0
+
     removed = 0
-    for d in (AUDIO_DIR, PHOTO_DIR, VIDEO_DIR, USER_DIR, UPLOAD_VIDEO_DIR, MOMENTS_DIR, FAVORITE_DIR, MUSIC_DIR):
+    for d, url_prefix in (
+        (AUDIO_DIR, "/media/audio"),
+        (PHOTO_DIR, "/media/photos"),
+        (VIDEO_DIR, "/media/videos"),
+        (USER_DIR, "/media/user"),
+        (UPLOAD_VIDEO_DIR, "/media/video"),
+        (MOMENTS_DIR, "/media/moments"),
+        (FAVORITE_DIR, "/media/favorites"),
+        (MUSIC_DIR, "/media/music"),
+        (NEWS_DIR, "/media/news"),
+        (NEWS_VIDEO_DIR, "/media/news/videos"),
+    ):
         try:
             for fn in os.listdir(d):
                 p = os.path.join(d, fn)
                 try:
                     if not os.path.isfile(p):
                         continue
-                    if fn in refs:
+                    if (url_prefix + "/" + fn) in refs_urls or fn in refs_base:
                         continue
                     if os.path.getmtime(p) >= cutoff:
                         continue

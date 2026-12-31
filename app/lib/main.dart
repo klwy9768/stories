@@ -194,6 +194,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver, RouteA
   Set<int> _hidden = {};
   Map<int, int> _hiddenSeen = {};
   bool _syncing = false;
+  bool _wasBg = false; // 是否真正进入过后台（paused/hidden）；用于过滤 inactive 抖动
   Set<int> _manualUnread = {};
   Map<int, String> _groupDrafts = {};
   Timer? _fgTimer;
@@ -338,21 +339,27 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver, RouteA
     // inactive（权限弹窗/下拉通知栏）不是真正的后台，避免前台时误发重复通知
     final fg = state == AppLifecycleState.resumed || state == AppLifecycleState.inactive;
     await prefs.setBool('app_foreground', fg);
-    if (fg) {
-      Api.ensureUrlTicket(); // 回前台检查票据有效期
-      // bg_since 只由后台服务用服务器时间推进，避免手机/服务器时钟偏差导致漏通知或重复通知
-      // 开关打开但服务没跑起来时，回前台后补启动
-      if (prefs.getBool('bg_service_enabled') ?? false) {
-        await startBackgroundServiceSafe();
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      _wasBg = true;
+      if (state == AppLifecycleState.paused) {
+        await LocalDb.flush();
+        await Log.flush();
       }
-      if (!mounted) return;
-      if (_routeVisible) {
-        _load();
-        _maybeCheckUpdate();
-      }
-    } else if (state == AppLifecycleState.paused) {
-      await LocalDb.flush();
-      await Log.flush();
+      return;
+    }
+    // 只有从真正后台回到前台才跑重活；下拉通知栏/权限弹窗（inactive→resumed）不触发
+    if (state != AppLifecycleState.resumed || !_wasBg) return;
+    _wasBg = false;
+    await prefs.reload();
+    Api.ensureUrlTicket(); // 回前台检查票据有效期
+    // 开关打开但服务没跑起来时，回前台后补启动
+    if (prefs.getBool('bg_service_enabled') ?? false) {
+      await startBackgroundServiceSafe();
+    }
+    if (!mounted) return;
+    if (_routeVisible) {
+      _load();
+      _maybeCheckUpdate();
     }
   }
 

@@ -59,7 +59,7 @@ def fake_embed(texts, timeout=0):
 
 
 knowledge._embed = fake_embed          # 检索/入库统一走假嵌入
-knowledge._rerank = lambda q, docs: None   # 关掉重排，验证"重排失败退回余弦"路径
+knowledge._rerank = lambda q, docs, **k: None   # 关掉重排，验证"重排失败退回余弦"路径
 
 _judge_state = {"p": 0.1}
 ai.decision_probs = lambda state, questions, timeout=8: {k: _judge_state["p"] for k in questions}
@@ -99,6 +99,8 @@ check("打包/解包往返一致", back is not None and abs(float(back[0]) - 0.5
       and abs(float(back[1]) + 1.25) < 1e-6, str(back))
 check("兼容旧的 JSON 数组向量", memory_kb._item_vec({"vector": [1.0, 2.0]}) is not None)
 check("损坏的 base64 返回 None（不抛异常）", memory_kb._item_vec({"vec_b64": "!!!not-base64!!!"}) is None)
+check("混有非法字符但可解码为 4 字节的 base64 也拒绝",
+      memory_kb._item_vec({"vec_b64": "!!!AAAA!!!"}) is None)
 
 print("\n[4] 入库管道（增量 + 水位 + 去重）")
 msgs = [

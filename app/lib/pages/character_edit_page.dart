@@ -211,7 +211,7 @@ class _CharacterEditPageState extends State<CharacterEditPage> {
                         child: _avatarFile != null
                             ? ClipRRect(
                                 borderRadius: BorderRadius.circular(8),
-                                child: Image.file(_avatarFile!, width: 76, height: 76, fit: BoxFit.cover))
+                                child: Image.file(_avatarFile!, width: 76, height: 76, cacheWidth: 228, fit: BoxFit.cover))
                             : DefaultAvatar(url: fullUrl(_avatarUrl), size: 76),
                       ),
                       const SizedBox(height: 8),

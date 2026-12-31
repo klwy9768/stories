@@ -28,3 +28,6 @@ ticket_secret
 *.bak
 *.bak-*
 Stories.apk
+
+# requirements.txt 需要进入构建上下文供 Dockerfile 单源安装
+!backend/requirements.txt

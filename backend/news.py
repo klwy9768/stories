@@ -836,10 +836,14 @@ def fetch_and_store(local_now=None, per_category: int = 4, days_keep: int = 7) -
     d2 = (local_dt - _dt.timedelta(days=1)).strftime("%m月%d日")
     date_desc = f"{d2} 和 {d1}"
     day = local_dt.strftime("%Y-%m-%d")
-    stats = {"added": 0, "skipped": 0, "categories": {}}
+    stats = {"added": 0, "skipped": 0, "categories": {}, "empty_cats": 0}
+    downloaded_all = set()  # 本轮下载过的本地图片/视频 URL（用于清理未入选候选，避免磁盘泄漏）
+    kept_files = set()      # 实际入库候选引用的本地文件
     for cat, hint in CATEGORIES:
         got = 0
         results = search_category(cat, hint, date_desc, max_uses=4)
+        if not results:
+            stats["empty_cats"] += 1
         cands = []
         scanned = 0
         videos_done = 0
@@ -864,6 +868,8 @@ def fetch_and_store(local_now=None, per_category: int = 4, days_keep: int = 7) -
                 continue
             image_url = meta.get("image") or ""
             local_img = download_image(image_url, referer=url) if image_url else ""
+            if local_img:
+                downloaded_all.add(local_img)
             # 配图非必需：抓不到图也照常入库（App 端显示占位图）
             summary = _clean_text(meta.get("description") or "")
             fulltext = extract_article_text(html)
@@ -889,6 +895,7 @@ def fetch_and_store(local_now=None, per_category: int = 4, days_keep: int = 7) -
                 video_url = find_and_download_video(html, url)
                 if video_url:
                     videos_done += 1
+                    downloaded_all.add(video_url)
             # 只收"完整"内容：正文够长 或 带可播放视频；否则（图+一句话）丢弃
             if len(fulltext) < 240 and not video_url:
                 stats["skipped"] += 1
@@ -903,10 +910,30 @@ def fetch_and_store(local_now=None, per_category: int = 4, days_keep: int = 7) -
             db.add_news(day, cat, _clean_text(title, 120), summary, url,
                         _source_name(url), local_img, published, content=fulltext,
                         video=video_url)
+            if local_img:
+                kept_files.add(local_img)
+            if video_url:
+                kept_files.add(video_url)
             got += 1
         stats["categories"][cat] = got
         stats["added"] += got
         _log(f"[news] 「{cat}」入库 {got} 条")
+    # 清理落选候选/中途被丢弃候选预先下载的图片和视频（文件名随机不共享；再查 DB 兜底防跨天引用误删）
+    removed_unkept = 0
+    for u in sorted(downloaded_all - kept_files):
+        try:
+            ref = db.get_conn().execute(
+                "SELECT 1 FROM news WHERE image=? OR video=? LIMIT 1", (u, u)).fetchone()
+            if ref:
+                continue
+            p = media.media_fs_path(u)
+            if p and os.path.exists(p):
+                os.remove(p)
+                removed_unkept += 1
+        except Exception:
+            pass
+    if removed_unkept:
+        _log(f"[news] 清理未入选候选媒体文件 {removed_unkept} 个")
     # 清理旧数据（含图片）
     cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - days_keep * 86400))
     for img in db.cleanup_news(cutoff):

@@ -390,8 +390,14 @@ async def _log_requests(request: Request, call_next):
     except Exception as e:
         logger.log_exc(f"[http] {request.method} {path} 异常: {e} ({(time.time()-t0):.2f}s)")
         raise
-    if not path.startswith(("/uploads", "/media")):
-        _log(f"[http] {request.method} {path} -> {response.status_code} ({(time.time()-t0):.2f}s)")
+    if path.startswith(("/uploads", "/media")):
+        return response
+    # 公网扫描器对非业务路径（/.env、/.git、/robots.txt 等）的大量 307/4xx 探测无诊断价值，
+    # 不写应用日志；/api、/admin 以及所有异常仍完整记录
+    status = response.status_code
+    if not path.startswith(("/api", "/admin")) and status in (307, 400, 401, 404, 405):
+        return response
+    _log(f"[http] {request.method} {path} -> {status} ({(time.time()-t0):.2f}s)")
     return response
 
 
@@ -1833,7 +1839,8 @@ async def _save_validated_upload(f: UploadFile, dir_path: str, prefix: str, limi
                     except Exception:
                         pass
                     raise HTTPException(400, "文件太大")
-                out.write(chunk)
+                # 大文件同步写盘放线程池执行，避免慢盘阻塞事件循环影响其他请求
+                await run_in_threadpool(out.write, chunk)
     except HTTPException:
         raise
     except Exception:
@@ -1842,7 +1849,7 @@ async def _save_validated_upload(f: UploadFile, dir_path: str, prefix: str, limi
         except Exception:
             pass
         raise HTTPException(400, "保存文件失败")
-    if ext in _IMAGE_UPLOAD_EXTS and not _verify_image_file(path, ext):
+    if ext in _IMAGE_UPLOAD_EXTS and not await run_in_threadpool(_verify_image_file, path, ext):
         try:
             os.remove(path)
         except Exception:
@@ -2359,7 +2366,8 @@ def _moment_brief(character: dict, chat: dict, with_recent: bool = True) -> str:
     try:
         cid_m = int(character.get("id") or 0)
         own = db.recent_character_moments(cid_m, 5) if cid_m else []
-    except Exception:
+    except Exception as e:
+        _log(f"[moment] 读取角色近期朋友圈失败 cid={character.get('id')}: {e}", level="WARNING")
         own = []
     if own:
         parts.append("你最近发过的朋友圈（不要重复主题、不要自我矛盾）：\n"
@@ -3478,8 +3486,8 @@ def chat_unread_batch(data: UnreadBatchIn):
 
 @app.get("/api/chat/messages")
 async def chat_messages(character_id: int, after_id: int = 0, wait: bool = False):
-    # 异步端点：长轮询等待用 await 让出事件循环，不占用同步线程池
-    c = db.get_character(character_id)
+    # 异步端点：长轮询等待用 await 让出事件循环；DB 读取与序列化放到线程池，避免在事件循环上同步阻塞
+    c = await run_in_threadpool(db.get_character, character_id)
     if not c:
         raise HTTPException(404, "not found")
 
@@ -3490,14 +3498,25 @@ async def chat_messages(character_id: int, after_id: int = 0, wait: bool = False
     except Exception:
         pass
 
+    rows = None
     if wait:
+        # after_id<=0 首次加载与最终返回一样取最新 800 条；after_id>0 增量仍取全部未读（避免跳消息）
+        lim = 800 if after_id <= 0 else 0
         for _ in range(25):
-            rows = db.get_messages(character_id, after_id)
+            rows = await run_in_threadpool(db.get_messages, character_id, after_id, lim)
             if rows:
                 break
             await asyncio.sleep(1)
 
-    rows = db.get_messages(character_id, after_id, 800 if after_id <= 0 else 0)
+    # 长轮询循环最后一次已查到最新结果，直接复用，不再多查一次
+    if rows is None:
+        rows = await run_in_threadpool(db.get_messages, character_id, after_id, 800 if after_id <= 0 else 0)
+    return await run_in_threadpool(_chat_messages_payload, character_id, rows, c)
+
+
+def _chat_messages_payload(character_id: int, rows: list, c: dict = None) -> dict:
+    if c is None:
+        c = db.get_character(character_id)
     chat = db.get_chat(character_id)
     return {
         "messages": [_msg_dict(r) for r in rows],
@@ -3660,8 +3679,15 @@ def chat_rewind(data: RewindIn):
     if not _lk.acquire(timeout=20):
         return {"ok": False, "error": "正在生成回复，请稍后重试"}
     try:
+        doomed = [int(r[0]) for r in db.get_conn().execute(
+            "SELECT id FROM messages WHERE character_id=? AND id>?",
+            (data.character_id, data.msg_id)).fetchall()]
         deleted = db.delete_messages_after(data.character_id, data.msg_id)
         db.clear_pending(data.character_id)   # 清掉未发出的分段与待生成回复
+        try:
+            memory_kb.remove_mids(memory_kb.scope_of_char(int(data.character_id)), doomed)
+        except Exception as e:
+            _log(f"[memory] 回溯同步清理记忆失败 cid={data.character_id}: {e}", level="WARNING")
     finally:
         _lk.release()
     _wake_cancel(data.character_id)       # 取消闹铃与沉默倒计时
@@ -3764,13 +3790,26 @@ def chat_reset(data: IdIn):
     c = db.get_character(data.id)
     if not c:
         raise HTTPException(404, "not found")
-    db.clear_pending(data.id)  # 连待发队列一起清：重置后不再有旧回复/分段迟到落库
-    with _longmem_lock:
-        db.reset_messages(data.id)
-    greeting = (c.get("greeting") or "").strip()
-    greeting_id = 0
-    if greeting:
-        greeting_id = db.add_message(data.id, "character", "text", greeting)
+    # 与在途回复生成/分段投递互斥（同 chat_rewind）：防止已取出的旧队列快照在重置后“复活”落库
+    _lk = _proc_lock_for(data.id)
+    if not _lk.acquire(timeout=20):
+        # 用 409 而非 200+ok:false：现有 App 1.0.65 只把非 2xx 当失败，否则会误清本地缓存并提示成功
+        raise HTTPException(409, "正在生成回复，请稍后重试")
+    try:
+        db.clear_pending(data.id)
+        with _longmem_lock:
+            db.reset_messages(data.id)
+        # 同步清空已索引的向量记忆（私有版已有；公开版此前漏清，重置后旧记忆仍会被注入提示词）
+        try:
+            memory_kb.clear_scope(memory_kb.scope_of_char(int(data.id)))
+        except Exception as e:
+            _log(f"[memory] 重置聊天时清空记忆失败 cid={data.id}: {e}", level="WARNING")
+        greeting = (c.get("greeting") or "").strip()
+        greeting_id = 0
+        if greeting:
+            greeting_id = db.add_message(data.id, "character", "text", greeting)
+    finally:
+        _lk.release()
     return {"ok": True, "greeting_id": greeting_id}
 
 
@@ -4434,6 +4473,10 @@ def admin_message_delete(request: Request, data: MessageIdIn):
         raise HTTPException(404, "消息不存在")
     db.delete_message(data.id)
     db.delete_pending_by_ref(data.id)  # 引用该消息的待生成回复一并取消，避免回复"幽灵消息"
+    try:
+        memory_kb.remove_mids(memory_kb.scope_of_char(int(msg["character_id"])), [int(data.id)])
+    except Exception as e:
+        _log(f"[memory] 删除消息同步清理记忆失败 mid={data.id}: {e}", level="WARNING")
     # 一致性：删到摘要水位线之前的消息时，摘要已含被删内容 → 清掉等待重新压缩；并修正 last_msg_at
     try:
         chat = db.get_chat(msg["character_id"])
@@ -4454,11 +4497,18 @@ def admin_messages_clear(request: Request, data: IdIn):
     c = db.get_character(data.id)
     if not c:
         raise HTTPException(404, "角色不存在")
-    with _longmem_lock:
-        db.clear_messages(data.id)
-    greeting = (c.get("greeting") or "").strip()
-    if greeting:
-        db.add_message(data.id, "character", "text", greeting)
+    _lk = _proc_lock_for(data.id)
+    if not _lk.acquire(timeout=20):
+        raise HTTPException(409, "正在生成回复，请稍后重试")
+    try:
+        db.clear_pending(data.id)
+        with _longmem_lock:
+            db.clear_messages(data.id)
+        greeting = (c.get("greeting") or "").strip()
+        if greeting:
+            db.add_message(data.id, "character", "text", greeting)
+    finally:
+        _lk.release()
     _log(f"[admin] 清空对话 character={data.id} ({c['name']})")
     return {"ok": True}
 
@@ -4838,8 +4888,14 @@ def admin_group_messages(request: Request, gid: int, limit: int = 100, before_id
 def admin_group_message_delete(request: Request, data: MessageIdIn):
     _require_admin(request)
     conn = db.get_conn()
+    row = conn.execute("SELECT group_id FROM group_messages WHERE id=?", (data.id,)).fetchone()
     conn.execute("DELETE FROM group_messages WHERE id=?", (data.id,))
     conn.commit()
+    if row:
+        try:
+            memory_kb.remove_mids(memory_kb.scope_of_group(int(row[0])), [int(data.id)])
+        except Exception as e:
+            _log(f"[memory] 删群消息同步清理记忆失败 mid={data.id}: {e}", level="WARNING")
     return {"ok": True}
 
 
@@ -4847,8 +4903,14 @@ def admin_group_message_delete(request: Request, data: MessageIdIn):
 def admin_group_messages_clear(request: Request, data: GroupIdIn):
     _require_admin(request)
     conn = db.get_conn()
+    doomed = [int(r[0]) for r in conn.execute(
+        "SELECT id FROM group_messages WHERE group_id=?", (data.gid,)).fetchall()]
     conn.execute("DELETE FROM group_messages WHERE group_id=?", (data.gid,))
     conn.commit()
+    try:
+        memory_kb.remove_mids(memory_kb.scope_of_group(int(data.gid)), doomed)
+    except Exception as e:
+        _log(f"[memory] 清空群消息同步清理记忆失败 gid={data.gid}: {e}", level="WARNING")
     return {"ok": True}
 
 
@@ -5117,6 +5179,10 @@ def admin_messages_batch_delete(request: Request, data: IdsIn):
     for r in rows:
         per_cid.setdefault(int(r["character_id"]), []).append(int(r["id"]))
     for cid0, mids in per_cid.items():
+        try:
+            memory_kb.remove_mids(memory_kb.scope_of_char(cid0), mids)
+        except Exception as e:
+            _log(f"[memory] 批量删消息同步清理记忆失败 cid={cid0}: {e}", level="WARNING")
         for mid in mids:
             try:
                 db.delete_pending_by_ref(mid)
@@ -5149,6 +5215,10 @@ def admin_group_messages_batch_delete(request: Request, data: IdsIn):
     for r in rows:
         per_gid.setdefault(int(r["group_id"]), []).append(int(r["id"]))
     for gid0, mids in per_gid.items():
+        try:
+            memory_kb.remove_mids(memory_kb.scope_of_group(gid0), mids)
+        except Exception as e:
+            _log(f"[memory] 群消息批量删除同步清理记忆失败 gid={gid0}: {e}", level="WARNING")
         try:
             conn.execute(
                 "UPDATE group_state SET last_read_id = MIN(COALESCE(last_read_id,0), ?) WHERE group_id=?",
@@ -5508,6 +5578,10 @@ def group_settings(data: GroupSettingsIn):
         raise HTTPException(404, "not found")
     if data.delete:
         db.delete_group(data.gid)
+        try:
+            memory_kb.clear_scope(memory_kb.scope_of_group(int(data.gid)))
+        except Exception as e:
+            _log(f"[memory] 删除群聊时清理群记忆失败 gid={data.gid}: {e}", level="WARNING")
         _log(f"[group] 删除群聊 #{data.gid}")
         return {"ok": True}
     fields = {}
@@ -6452,9 +6526,19 @@ def _news_fetch_async(day: str = "") -> bool:
             stats = news.fetch_and_store(local_now=_wake_local_now(_wake_cfg()))
             _news_state["last"] = time.time()
             _news_state["result"] = stats
-            if day:
+            # 全部搜索分类均无返回且无去重跳过 → 视为上游搜索失败：不写 news_last_day、设 30 分钟冷却自动重试。
+            # 搜索正常返回但 URL 均已存在（added=0、skipped>0）属于正常全重复，仍记当日完成。
+            all_failed = (int(stats.get("empty_cats") or 0) >= len(news.CATEGORIES)
+                          and not stats.get("added") and not stats.get("skipped"))
+            if all_failed:
+                _news_state["fail_until"] = time.time() + 1800
+                _log(f"[news] 全部分类搜索无结果，按失败处理（30 分钟后重试）: {stats}", level="WARNING")
+            else:
+                _news_state["fail_until"] = 0.0
                 try:
-                    db.set_settings({"news_last_day": day})
+                    # 手动刷新未传 day 时也要记录完成日期，避免 30 秒后定时循环紧接着再全量跑一遍付费搜索
+                    done_day = day or _wake_local_now(_wake_cfg()).strftime("%Y-%m-%d")
+                    db.set_settings({"news_last_day": done_day})
                 except Exception:
                     pass
             _log(f"[news] 更新完成: {stats}")

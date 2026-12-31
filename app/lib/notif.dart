@@ -86,9 +86,19 @@ Future<void> initBackgroundService() async {
   );
 }
 
+Future<void>? _startingBgService;
+
 /// 安全的延迟启动：只允许在 App 前台激活一段时间后调用；
 /// 任何异常都被吞掉并且不会使 App 崩溃（插件已打补丁）。
-Future<void> startBackgroundServiceSafe() async {
+/// 带在途 Future 锁：权限弹窗触发生命周期回调等并发调用共享同一次启动流程，
+/// 不会重复请求权限或并发 isRunning()==false 后重复 startService。
+Future<void> startBackgroundServiceSafe() {
+  return _startingBgService ??= _startBackgroundServiceInner().whenComplete(() {
+    _startingBgService = null;
+  });
+}
+
+Future<void> _startBackgroundServiceInner() async {
   try {
     // 只有需要后台通知时才触碰通知组件与权限弹窗
     await ensureNotifInited();
@@ -147,10 +157,15 @@ void onServiceStart(ServiceInstance service) async {
   // 停止指令优先注册：无论后续初始化是否失败，用户关开关都能停掉服务
   var stopped = false;
   Timer? pollTimer;
+  // 后台 isolate 常驻 HTTP Client：复用 keep-alive 连接；收到停止指令立即断开
+  final httpClient = http.Client();
   try {
     service.on('stopService').listen((_) {
       stopped = true;
       pollTimer?.cancel();
+      try {
+        httpClient.close();
+      } catch (_) {}
       service.stopSelf();
     });
   } catch (_) {}
@@ -184,6 +199,13 @@ void onServiceStart(ServiceInstance service) async {
     const android = AndroidInitializationSettings('ic_stat_stories');
     await plugin.initialize(const InitializationSettings(android: android));
   } catch (_) {}
+  if (stopped) {
+    try {
+      httpClient.close();
+      service.stopSelf();
+    } catch (_) {}
+    return;
+  }
   Log.log('service', 'background service started, base=${prefs.getString('api_base') ?? 'default'}');
 
   var polling = false;
@@ -196,6 +218,7 @@ void onServiceStart(ServiceInstance service) async {
     var nextDelay = 15;
     try {
       await prefs.reload(); // 跨 isolate 读取最新值（app_foreground/api_base 等）
+      if (stopped) return;
       final base = prefs.getString('api_base') ??
           (kEnvApiBase.isNotEmpty ? migrateBase(kEnvApiBase) : apiBase);
       final fg = prefs.getBool('app_foreground') ?? true;
@@ -213,10 +236,11 @@ void onServiceStart(ServiceInstance service) async {
       if (noCursor) {
         since = DateTime.now().millisecondsSinceEpoch / 1000.0 - 60;
       }
-      final r = await http
+      final r = await httpClient
           .get(Uri.parse('$base/api/poll_all?since=$since'),
               headers: {'X-App-Token': prefs.getString('app_token') ?? appToken})
           .timeout(const Duration(seconds: 20));
+      if (stopped) return; // 停止期间已完成/失败的在途请求不再推进游标或弹通知
       if (r.statusCode < 200 || r.statusCode >= 300) {
         Log.log('service', 'poll_all HTTP ${r.statusCode}');
         throw Exception('HTTP ${r.statusCode}');
@@ -250,6 +274,9 @@ void onServiceStart(ServiceInstance service) async {
       if (list.isNotEmpty) {
         String? lastTitle;
         String? lastPreview;
+        // 先按通知 id 聚合（同一 id 只保留最新一条），最后每个会话只调一次 plugin.show，
+        // 避免同一会话连发多条时对高重要度渠道重复弹横幅/响铃 N 次。
+        final byId = <int, Map<String, String>>{};
         for (final m in list) {
           final mm = (m as Map).cast<String, dynamic>();
           // 通知 id 按"会话"合并：同一角色/群/朋友圈的多条消息只占一条，更新为最新内容（微信式）
@@ -266,9 +293,23 @@ void onServiceStart(ServiceInstance service) async {
           final isMoment = kindStr == 'moment' || kindStr == 'moment_comment';
           final title = (mm['name'] ?? 'Stories') as String;
           final preview = cleanMetaTime((mm['preview'] ?? '新消息').toString());
+          byId[id] = {
+            'title': title,
+            'preview': preview,
+            'payload': isMoment
+                ? 'moments'
+                : (kindStr == 'group' ? 'group:${mm['gid']}' : '${mm['character_id']}'),
+          };
+          lastTitle = title;
+          lastPreview = preview;
+        }
+        for (final e in byId.entries) {
+          if (stopped) break;
+          final v = e.value;
+          final preview = v['preview'] ?? '';
           await plugin.show(
-            id,
-            title,
+            e.key,
+            v['title'],
             preview,
             NotificationDetails(
               android: AndroidNotificationDetails(
@@ -280,12 +321,8 @@ void onServiceStart(ServiceInstance service) async {
                 styleInformation: BigTextStyleInformation(preview),
               ),
             ),
-            payload: isMoment
-                ? 'moments'
-                : (kindStr == 'group' ? 'group:${mm['gid']}' : '${mm['character_id']}'),
+            payload: v['payload'],
           );
-          lastTitle = title;
-          lastPreview = preview;
         }
         // 常驻通知同步显示最新消息（不再一直显示"保持连接"，点开可进 App）
         try {
@@ -312,5 +349,11 @@ void onServiceStart(ServiceInstance service) async {
     }
   }
 
-  pollTimer = Timer(const Duration(seconds: 15), pollOnce);
+  if (!stopped) {
+    pollTimer = Timer(const Duration(seconds: 15), pollOnce);
+  } else {
+    try {
+      httpClient.close();
+    } catch (_) {}
+  }
 }

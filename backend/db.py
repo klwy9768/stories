@@ -13,7 +13,9 @@ DB_PATH = os.environ.get("STORIES_DB_PATH", os.path.join(DATA_DIR, "stories.db")
 
 # 每线程独立连接：避免多线程共享单一事务上下文互相提交/回滚（WAL + busy_timeout 保证并发安全）
 _tls = threading.local()
-_conn_registry = {}          # 线程 ident -> conn（供后台回收已结束线程的连接，防 FD 泄漏）
+# 用唯一 token（而非会被操作系统复用的 thread.ident）做键，值存 (线程对象, conn)；
+# 回收判断线程对象 is_alive() 且在同一把锁内完成，避免 ident 复用导致连接泄漏或误关新线程活跃连接。
+_conn_registry = {}          # token -> (owner_thread_obj, conn)
 _conn_reg_lock = threading.Lock()
 
 
@@ -28,20 +30,24 @@ def get_conn():
         conn.execute("PRAGMA busy_timeout=5000")   # 多线程并发写时等待而非直接报错
         conn.execute("PRAGMA synchronous=NORMAL")
         _tls.conn = conn
+        token = object()
+        _tls.conn_token = token
         with _conn_reg_lock:
-            _conn_registry[threading.get_ident()] = conn
+            _conn_registry[token] = (threading.current_thread(), conn)
     return conn
 
 
 def reap_dead_conns() -> int:
     """回收已结束线程遗留的数据库连接（由后台循环定期调用），返回回收数量"""
-    alive = {t.ident for t in threading.enumerate()}
+    cur_thread = threading.current_thread()
     dead = []
     with _conn_reg_lock:
-        for ident, conn in list(_conn_registry.items()):
-            if ident not in alive:
+        for token, (owner, conn) in list(_conn_registry.items()):
+            if owner is cur_thread:
+                continue
+            if not owner.is_alive():
                 dead.append(conn)
-                _conn_registry.pop(ident, None)
+                _conn_registry.pop(token, None)
     n = 0
     for conn in dead:
         try:
@@ -432,6 +438,7 @@ def init_db():
             "CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at)",
             "CREATE INDEX IF NOT EXISTS idx_moment_tasks_due ON moment_tasks(due_ts)",
             "CREATE INDEX IF NOT EXISTS idx_moments_author ON moments(author, id)",
+             "CREATE INDEX IF NOT EXISTS idx_moments_char_id ON moments(character_id, id)",
             "CREATE INDEX IF NOT EXISTS idx_moment_comments_role ON moment_comments(role, id)",
             "CREATE INDEX IF NOT EXISTS idx_kb_docs_scope ON kb_docs(scope, character_id)",
             "CREATE INDEX IF NOT EXISTS idx_moments_created ON moments(created_at)",
@@ -1013,16 +1020,13 @@ def take_script_pending_and_clear(cid: int):
       因此把语音任务数返回给调用方用于退款。
     """
     conn = get_conn()
-    rows = conn.execute(
-        "SELECT id, kind, content FROM pending_tasks "
-        "WHERE character_id=? AND kind IN ('script','voice','sticker') ORDER BY ts, id",
-        (cid,)).fetchall()
-    if not rows:
-        return "", 0
-    ids = [int(r["id"]) for r in rows]
-    marks = ",".join("?" * len(ids))
-    conn.execute(f"DELETE FROM pending_tasks WHERE id IN ({marks})", ids)
+    # 单条 DELETE ... RETURNING 原子完成取出+删除：避免并发请求同时 SELECT 到同一批任务后重复补发/双倍退语音额度
+    rows = [dict(r) for r in conn.execute(
+        "DELETE FROM pending_tasks WHERE character_id=? AND kind IN ('script','voice','sticker') "
+        "RETURNING id, kind, content, ts",
+        (cid,)).fetchall()]
     conn.commit()
+    rows.sort(key=lambda r: (float(r["ts"] or 0), int(r["id"] or 0)))
     text = "".join((r["content"] or "").strip() for r in rows
                    if (r["kind"] or "") == "script" and (r["content"] or "").strip())
     voices = sum(1 for r in rows if (r["kind"] or "") == "voice")
@@ -1435,6 +1439,16 @@ def recent_user_moments(limit: int = 20):
     conn = get_conn()
     rows = conn.execute(
         "SELECT * FROM moments WHERE author='user' ORDER BY id DESC LIMIT ?", (limit,)
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def recent_character_moments(character_id: int, limit: int = 5):
+    """某角色最近发过的朋友圈（供朋友圈文案防自我重复/自我矛盾）"""
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT * FROM moments WHERE author='character' AND character_id=? ORDER BY id DESC LIMIT ?",
+        (int(character_id), int(limit)),
     ).fetchall()
     return [dict(r) for r in rows]
 

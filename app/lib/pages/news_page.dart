@@ -60,6 +60,15 @@ class _NewsPageState extends State<NewsPage> {
     _pollCount = 0;
     var inflight = false;
     _poll = Timer.periodic(const Duration(seconds: 4), (t) async {
+      if (!mounted) {
+        t.cancel();
+        return;
+      }
+      // 被详情页盖住或 App 退后台时不空转计时/请求，也不往底层页面弹提示；可见时再接着等结果
+      if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+          !(ModalRoute.of(context)?.isCurrent ?? true)) {
+        return;
+      }
       if (inflight) return; // 防重入：上一轮请求未返回则跳过本次
       inflight = true;
       try {

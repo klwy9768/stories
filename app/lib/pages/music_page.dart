@@ -26,8 +26,8 @@ class _MusicPageState extends State<MusicPage> {
   bool _shuffle = false;
   int _current = -1;
   bool _playing = false;
-  Duration _pos = Duration.zero;
   Duration _dur = Duration.zero;
+  final ValueNotifier<Duration> _posN = ValueNotifier(Duration.zero); // 进度独立通知，避免每 200ms 重建整页
   bool _dragging = false; // 拖动进度条时暂停跟随播放位置，避免回弹
   StreamSubscription<Duration>? _subPos;
   StreamSubscription<Duration>? _subDur;
@@ -37,7 +37,7 @@ class _MusicPageState extends State<MusicPage> {
   void initState() {
     super.initState();
     _subPos = _player.onPositionChanged.listen((p) {
-      if (mounted && !_dragging) setState(() => _pos = p);
+      if (mounted && !_dragging) _posN.value = p;
     });
     _subDur = _player.onDurationChanged.listen((d) {
       if (mounted) setState(() => _dur = d);
@@ -51,6 +51,7 @@ class _MusicPageState extends State<MusicPage> {
     _subPos?.cancel();
     _subDur?.cancel();
     _subDone?.cancel();
+    _posN.dispose();
     _player.dispose();
     super.dispose();
   }
@@ -98,13 +99,16 @@ class _MusicPageState extends State<MusicPage> {
     if (i < 0 || i >= _tracks.length) return;
     final m = _tracks[i];
     try {
+      await Api.ensureUrlTicket();
+      final u = fullUrl('${m['url']}');
+      if (u.isEmpty) throw Exception('缺少有效播放票据');
       await _player.stop();
-      await _player.play(UrlSource(fullUrl('${m['url']}')));
+      await _player.play(UrlSource(u));
+      _posN.value = Duration.zero;
       if (mounted) {
         setState(() {
           _current = i;
           _playing = true;
-          _pos = Duration.zero;
           _dur = Duration.zero;
         });
       }
@@ -285,8 +289,6 @@ class _MusicPageState extends State<MusicPage> {
 
   Widget _playerBar() {
     final title = '${_tracks[_current]['title'] ?? ''}';
-    final total = _dur.inMilliseconds <= 0 ? 1 : _dur.inMilliseconds;
-    final v = _pos.inMilliseconds.clamp(0, total).toDouble();
     return Container(
       color: Colors.white,
       child: SafeArea(
@@ -301,22 +303,34 @@ class _MusicPageState extends State<MusicPage> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis),
               ),
-              Text('${_fmtDur(_pos)} / ${_fmtDur(_dur)}',
-                  style: const TextStyle(fontSize: 12, color: Color(0xFF999999))),
             ]),
-            Slider(
-              value: v,
-              max: total.toDouble(),
-              onChanged: (x) {
-                _dragging = true;
-                setState(() => _pos = Duration(milliseconds: x.toInt()));
-              },
-              onChangeEnd: (x) async {
-                try {
-                  await _player.seek(Duration(milliseconds: x.toInt()));
-                } finally {
-                  _dragging = false;
-                }
+            ValueListenableBuilder<Duration>(
+              valueListenable: _posN,
+              builder: (_, pos, _) {
+                final total = _dur.inMilliseconds <= 0 ? 1 : _dur.inMilliseconds;
+                final v = pos.inMilliseconds.clamp(0, total).toDouble();
+                return Column(mainAxisSize: MainAxisSize.min, children: [
+                  Row(children: [
+                    const Spacer(),
+                    Text('${_fmtDur(pos)} / ${_fmtDur(_dur)}',
+                        style: const TextStyle(fontSize: 12, color: Color(0xFF999999))),
+                  ]),
+                  Slider(
+                    value: v,
+                    max: total.toDouble(),
+                    onChanged: (x) {
+                      _dragging = true;
+                      _posN.value = Duration(milliseconds: x.toInt());
+                    },
+                    onChangeEnd: (x) async {
+                      try {
+                        await _player.seek(Duration(milliseconds: x.toInt()));
+                      } finally {
+                        _dragging = false;
+                      }
+                    },
+                  ),
+                ]);
               },
             ),
             Row(mainAxisAlignment: MainAxisAlignment.center, children: [

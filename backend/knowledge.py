@@ -41,7 +41,20 @@ CHAR_TOPN = 6
 PUBLIC_TOPN = 2
 KW_THRESHOLD = 0.5      # 纯关键词兜底时的命中阈值（查询覆盖率）
 
-_cache = {}  # scope_id -> (mtime, items)
+_cache = {}  # scope_id -> (stamp, _KBItems)
+
+
+class _KBItems(list):
+    """list 子类：附带预计算的 numpy 矩阵 mat 与零保护的行范数 norms。
+
+    对调用方仍是普通 list；score_all 可直接做矩阵乘法，不必每次查询都从 Python
+    嵌套列表重建矩阵（913×1024 的库每次重建约 40~80ms，复用矩阵后 <1ms）。
+    """
+
+    def __init__(self, iterable=(), mat=None, norms=None):
+        super().__init__(iterable)
+        self.mat = mat
+        self.norms = norms
 _embed_fail_until = 0.0  # 查询向量失败的负缓存（避免每条消息白等超时）
 
 
@@ -58,27 +71,42 @@ def _vector_path(scope: str, character_id: int) -> str:
 
 
 def _load(scope: str, character_id: int):
-    """加载向量文件（带 mtime+size 缓存；损坏条目自动丢弃）"""
+    """加载向量文件（带 mtime+size 缓存；向量以 float32 矩阵行视图缓存，降低内存占用）"""
     path = _vector_path(scope, character_id)
     key = _scope_id(scope, character_id)
     try:
         st = os.stat(path)
-        stamp = (st.st_mtime, st.st_size)
+        stamp = (st.st_mtime_ns, st.st_size)
     except OSError:
-        return []
+        return _KBItems()
     cached = _cache.get(key)
     if cached and cached[0] == stamp:
         return cached[1]
     try:
         with open(path, encoding="utf-8") as f:
-            items = json.load(f)
+            raw = json.load(f)
     except Exception:
-        items = []
-    if not isinstance(items, list):
-        items = []
-    items = [it for it in items if isinstance(it, dict) and it.get("content") and it.get("vector")]
-    _cache[key] = (stamp, items)
-    return items
+        raw = []
+    if not isinstance(raw, list):
+        raw = []
+    items = [it for it in raw if isinstance(it, dict) and it.get("content") and it.get("vector")]
+    mat = norms = None
+    if items and _np is not None:
+        try:
+            dim = len(items[0]["vector"])
+            if dim > 0 and all(len(it["vector"]) == dim for it in items):
+                mat = _np.asarray([it["vector"] for it in items], dtype=_np.float32)
+                norms = _np.linalg.norm(mat, axis=1)
+                norms = _np.where(norms == 0, 1.0, norms)
+                # 用矩阵行视图替代 Python float 列表：1024 维向量从 ~32KB/条降到 ~4KB/条，
+                # 且与 mat 共享底层缓冲，不再在缓存里同时驻留两份向量。
+                for i, it in enumerate(items):
+                    it["vector"] = mat[i]
+        except Exception:
+            mat = norms = None
+    result = _KBItems(items, mat, norms)
+    _cache[key] = (stamp, result)
+    return result
 
 
 def _embed(texts: list, timeout: int = 120):
@@ -94,7 +122,22 @@ def _embed(texts: list, timeout: int = 120):
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             resp = json.loads(r.read().decode("utf-8"))
-        return [d["embedding"] for d in resp["data"]]
+        data = resp.get("data") if isinstance(resp, dict) else None
+        if not isinstance(data, list) or len(data) != len(texts):
+            raise ValueError("embedding 数量不符: got=%s expect=%d"
+                             % (len(data) if isinstance(data, list) else type(data).__name__, len(texts)))
+        # OpenAI 兼容接口带 index 时严格按 index 对齐（防止上游乱序导致文本配错向量）
+        if data and all(isinstance(d, dict) and d.get("index") is not None for d in data):
+            pairs = []
+            for d in data:
+                pairs.append((int(d["index"]), d))
+            if sorted(ix for ix, _ in pairs) != list(range(len(texts))):
+                raise ValueError("embedding index 不完整或有重复")
+            data = [d for _, d in sorted(pairs, key=lambda x: x[0])]
+        out_vecs = [d.get("embedding") if isinstance(d, dict) else None for d in data]
+        if any(not isinstance(v, list) or not v for v in out_vecs):
+            raise ValueError("embedding 存在空向量或格式异常")
+        return out_vecs
     except Exception as e:
         _log(f"[knowledge] embedding 失败: {e}", level="WARNING")
         return None
@@ -113,7 +156,11 @@ def embed_query(text: str, timeout: float = 12.0):
 
 
 def embed_queries(texts: list, timeout: float = 12.0):
-    """多查询批量向量（同样带失败冷却）。"""
+    """多查询批量向量（带失败冷却）。
+
+    注意：记忆检索用 2~3 秒的短预算，这种"本次放弃"不应把全局负缓存写满，
+    否则会连带把知识库（12 秒预算）也降级 60 秒。
+    """
     global _embed_fail_until
     if not texts:
         return None
@@ -121,7 +168,8 @@ def embed_queries(texts: list, timeout: float = 12.0):
         return None
     v = _embed(list(texts), timeout=max(1.0, float(timeout)))
     if not v:
-        _embed_fail_until = _time.time() + 60
+        if float(timeout) >= 6.0:
+            _embed_fail_until = _time.time() + 60
         return None
     return v
 
@@ -186,14 +234,18 @@ def score_all(q_vec, items: list) -> list:
         return []
     if _np is not None:
         try:
-            M = _np.asarray([it.get("vector") for it in items], dtype=_np.float32)
+            M = getattr(items, "mat", None)
+            if M is None:
+                M = _np.asarray([it.get("vector") for it in items], dtype=_np.float32)
             q = _np.asarray(q_vec, dtype=_np.float32)
-            if M.ndim == 2 and M.shape[1] == q.shape[0]:
+            if q.ndim == 1 and M.ndim == 2 and M.shape[1] == q.shape[0] and M.shape[0] == len(items):
                 qn = float(_np.linalg.norm(q)) or 1.0
-                n = _np.linalg.norm(M, axis=1)
-                n[n == 0] = 1.0
+                n = getattr(items, "norms", None)
+                if n is None or len(n) != M.shape[0]:
+                    n = _np.linalg.norm(M, axis=1)
+                    n = _np.where(n == 0, 1.0, n)
                 s = (M @ q) / (n * qn)
-                return list(zip(items, [float(x) for x in s]))
+                return list(zip(items, s.tolist()))
         except Exception:
             pass
     return [(it, _cosine(q_vec, it.get("vector"))) for it in items]
@@ -295,8 +347,11 @@ def rebuild_scope(scope: str, character_id: int = 0) -> int:
         todo = []  # (idx, content)
         for c in chunks:
             items.append({"doc_id": c["doc_id"], "heading": c.get("heading", ""), "content": c["content"], "vector": None})
-            if old_map.get(c["content"]):
-                items[-1]["vector"] = old_map[c["content"]]
+            old_v = old_map.get(c["content"])
+            # _load 缓存的向量可能是 numpy 行视图：转回普通 Python list，
+            # 避免 ndarray 真值判断抛 ValueError、也保证后续 json.dump 可序列化
+            if old_v is not None and len(old_v) > 0:
+                items[-1]["vector"] = [float(x) for x in old_v]
             else:
                 todo.append((len(items) - 1, c["content"]))
 
@@ -332,6 +387,12 @@ def rebuild_scope(scope: str, character_id: int = 0) -> int:
             failed = still
 
         kept = [it for it in items if it.get("vector")]
+        # 整体失败（或过半失败）时不要用残缺/空列表覆盖旧文件：
+        # 否则一次 embedding 服务抖动就会把该角色原有可检索知识清空，而且没有后台补采。
+        if items and (not kept or len(failed) > len(items) // 2):
+            _log("[knowledge] embedding 大面积失败（%d/%d 失败，%s/%s），保留旧向量文件等待重试"
+                 % (len(failed), len(items), scope, character_id), level="WARNING")
+            return len(old)
         if failed:
             _log(f"[knowledge] embedding 仍有 {len(failed)} 条缺失（{scope}/{character_id}），"
                  f"已保留其余 {len(kept)} 条；下次重建会自动补齐", level="WARNING")
@@ -371,9 +432,22 @@ def _cap_public(items: list, top_k: int, cap: int) -> list:
     return out
 
 
+def _kw_threshold_for(query: str) -> float:
+    """纯关键词兜底时的自适应阈值。
+
+    固定 0.5 对长句几乎不可达（14 字查询命中一个 3 字词只有 ~0.23），
+    这里按「命中 2 个 bigram 即可」放宽，短查询仍保持 0.5 的精度。
+    """
+    n = len(grams(query))
+    if n <= 0:
+        return KW_THRESHOLD
+    return max(0.12, min(KW_THRESHOLD, 2.0 / n))
+
+
 def retrieve(query: str, character_id: int, top_k: int = 3) -> list:
     """双层检索：角色库 Top6 + 公共库 Top2 → rerank → Top3。
     embedding 不可用时自动降级为关键词检索（不再直接返回空）。"""
+    _t0 = _time.time()
     try:
         char_items = _load("character", character_id)
         pub_items = _load("public", 0)
@@ -392,7 +466,7 @@ def retrieve(query: str, character_id: int, top_k: int = 3) -> list:
         q_vec = embed_query(query, timeout=12)
         q_grams = [term_grams(query)]
         kw_mode = q_vec is None
-        used_thr = KW_THRESHOLD if kw_mode else thr
+        used_thr = _kw_threshold_for(query) if kw_mode else thr
 
         kw_scale = 1.0 if kw_mode else 0.55
         char_scored = _score_items(q_vec, char_items, q_grams, kw_scale)
@@ -401,17 +475,23 @@ def retrieve(query: str, character_id: int, top_k: int = 3) -> list:
         pub_scored.sort(key=lambda x: -x[1])
 
         candidates = []
+        # 结果不附带向量本体（调用方只用 content/heading 等文本字段），保持轻量且可直接 JSON 序列化
         for it, s in char_scored[:CHAR_TOPN]:
             if s >= used_thr:
-                candidates.append({**it, "scope": "character", "_score": s})
+                candidates.append({k: v for k, v in it.items() if k != "vector"}
+                                  | {"scope": "character", "_score": s})
         for it, s in pub_scored[:PUBLIC_TOPN]:
             if s >= used_thr:
-                candidates.append({**it, "scope": "public", "_score": s})
+                candidates.append({k: v for k, v in it.items() if k != "vector"}
+                                  | {"scope": "public", "_score": s})
         if not candidates:
             return []
 
         docs = [c["content"] for c in candidates]
-        ranked = _rerank(query, docs)
+        ranked = None
+        # rerank 受整体时限约束：embedding 已经花掉的时间要算进来，避免一条回复多等 60 秒
+        if len(docs) >= 2 and (_time.time() - _t0) < 8.0:
+            ranked = _rerank(query, docs, timeout=2.5)
         if ranked:
             out = []
             for r in ranked[:top_k]:
